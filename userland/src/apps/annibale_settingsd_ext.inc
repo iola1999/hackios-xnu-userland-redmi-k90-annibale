@@ -176,9 +176,11 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 				fprintf(stderr, "annibale-settingsd: schema v1->v2 migration save rc=%d\n", mig_rc);
 			}
 		}
-		ann_settingsd_apply_all(ctx, true, ANN_GROUP_COUNT, &ctx->last_boot);
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		/* Bring up user-enabled jb daemons before the settings apply pass so
+		 * the local Apple Auth services listen before early auth daemons run. */
 		(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, false, crash_sm, NULL);
+		ann_settingsd_apply_all(ctx, true, ANN_GROUP_COUNT, &ctx->last_boot);
 	}
 	ann_settingsd_sync_exec_inject(ctx);
 	if (args_rc != 0 || rc != 0) {
