@@ -440,6 +440,8 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	UISearchController *_searchController;
 	enum ann_setting_group _pendingSearchGroup;
 	NSArray<NSNumber *> *_filteredIDs;
+	AnnibaleAppleAuthState *_appleAuthState;
+	NSString *_appleAuthError;
 }
 
 - (instancetype)init
@@ -608,8 +610,12 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	AnnibaleSettingsClient *client = [AnnibaleSettingsClient sharedClient];
 	[client refreshAllWithCompletion:^(__unused BOOL connected) {
 		[client refreshExtendedStateWithCompletion:^(__unused BOOL extOk) {
-			[self updateHeaderCard];
-			[self.tableView reloadData];
+			[AnnibaleAppleAuthClient fetchStateWithCompletion:^(AnnibaleAppleAuthState *state, NSString *error) {
+				self->_appleAuthState = state;
+				self->_appleAuthError = error;
+				[self updateHeaderCard];
+				[self.tableView reloadData];
+			}];
 		}];
 	}];
 }
@@ -762,7 +768,7 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	if ([self isSearching]) return (_filteredIDs.count > 0) ? (NSInteger)_filteredIDs.count : 1;
 	NSInteger ls = [self logicalSection:section];
 	if (ls == 0) return 5;
-	if (ls == 1) return 6;
+	if (ls == 1) return 7;
 	if (ls == 2) return 2;
 	if (ls == 3) return 2;
 	return 1;
@@ -911,16 +917,32 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 		cfg.image = [UIImage systemImageNamed:@"puzzlepiece.extension.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemPurpleColor;
 	} else if (ls == 1 && indexPath.row == 3) {
+		AnnibaleJBState *jb = client.jbState;
+		cfg.text = NSLocalizedString(@"Apple 账户与 App Store", nil);
+		if (_appleAuthState.installed) {
+			cfg.secondaryText = _appleAuthState.version.length > 0
+			    ? [NSString stringWithFormat:NSLocalizedString(@"已安装版本 %@", nil), _appleAuthState.version]
+			    : NSLocalizedString(@"已安装", nil);
+		} else if (_appleAuthError != nil && _appleAuthState == nil) {
+			cfg.secondaryText = NSLocalizedString(@"状态不可用", nil);
+		} else if (!jb.jbEnabled || !jb.jbLinked) {
+			cfg.secondaryText = NSLocalizedString(@"未启用", nil);
+		} else {
+			cfg.secondaryText = NSLocalizedString(@"未安装", nil);
+		}
+		cfg.image = [UIImage systemImageNamed:@"person.crop.circle.fill"];
+		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	} else if (ls == 1 && indexPath.row == 4) {
 		cfg.text = NSLocalizedString(@"应用崩溃报告", nil);
 		cfg.secondaryText = NSLocalizedString(@"脱敏预览", nil);
 		cfg.image = [UIImage systemImageNamed:@"exclamationmark.bubble.fill"];
 		cfg.imageProperties.tintColor = UIColor.systemPinkColor;
-	} else if (ls == 1 && indexPath.row == 4) {
+	} else if (ls == 1 && indexPath.row == 5) {
 		cfg.text = NSLocalizedString(@"导出脱敏诊断报告", nil);
 		cfg.secondaryText = NSLocalizedString(@"一键脱敏与分享", nil);
 		cfg.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
 		cfg.imageProperties.tintColor = UIColor.systemTealColor;
-	} else if (ls == 1 && indexPath.row == 5) {
+	} else if (ls == 1 && indexPath.row == 6) {
 		cfg.text = NSLocalizedString(@"本地 IPA 预检", nil);
 		cfg.secondaryText = NSLocalizedString(@"加密与安全检查", nil);
 		cfg.image = [UIImage systemImageNamed:@"checkmark.shield.fill"];
@@ -1008,10 +1030,12 @@ SearchValue(const struct ann_setting_desc *d, int32_t value)
 	} else if (ls == 1 && indexPath.row == 2) {
 		[self.navigationController pushViewController:[[AnnibaleRootlessViewController alloc] init] animated:YES];
 	} else if (ls == 1 && indexPath.row == 3) {
-		[self.navigationController pushViewController:[[AnnibaleCrashListViewController alloc] init] animated:YES];
+		[self.navigationController pushViewController:[[AnnibaleAppleAuthViewController alloc] init] animated:YES];
 	} else if (ls == 1 && indexPath.row == 4) {
-		[self.navigationController pushViewController:[[AnnibaleDiagViewController alloc] init] animated:YES];
+		[self.navigationController pushViewController:[[AnnibaleCrashListViewController alloc] init] animated:YES];
 	} else if (ls == 1 && indexPath.row == 5) {
+		[self.navigationController pushViewController:[[AnnibaleDiagViewController alloc] init] animated:YES];
+	} else if (ls == 1 && indexPath.row == 6) {
 		[self.navigationController pushViewController:[[AnnibaleIpaPreflightViewController alloc] init] animated:YES];
 	} else if (ls == 2 && indexPath.row == 0) {
 		[self openGroup:ANN_GROUP_DEVELOPER];

@@ -116,7 +116,7 @@ def assemble_app_and_ipa(
                 for item in sorted(lproj.iterdir()):
                     if item.is_file():
                         shutil.copy2(item, dst_lproj / item.name)
-    for name in ("packages.json", "irisin.json", "NOTICE.txt"):
+    for name in ("packages.json", "irisin.json", "appleauth.json", "NOTICE.txt"):
         shutil.copy2(info_plist.parent.parent / "bootstrap" / name, app_dir / name)
     (app_dir / "PkgInfo").write_bytes(b"APPL????")
     write_app_icons(app_dir)

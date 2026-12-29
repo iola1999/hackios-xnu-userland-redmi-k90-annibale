@@ -13,7 +13,10 @@
 - (instancetype)init
 {
 	self = [super initWithStyle:UITableViewStyleInsetGrouped];
-	if (self) _ownGoal = YES;
+	if (self) {
+		_rootless = YES;
+		_ownGoal = YES;
+	}
 	return self;
 }
 
@@ -87,7 +90,8 @@
 
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
-	if (section == 1 && _rootless) return NSLocalizedString(@"部分 Rootless 软件包在新版 iOS 上可能无法使用。", nil);
+	if (section == 1 && _rootless) return NSLocalizedString(@"Rootless 是默认布局。部分 Rootless 软件包在新版 iOS 上可能无法使用。", nil);
+	if (section == 1) return NSLocalizedString(@"RootHide 使用独立前缀，仅适合明确要求该布局的软件包。", nil);
 	if (section == 2) return NSLocalizedString(@"安装后，插件注入保持关闭。", nil);
 	return nil;
 }
@@ -103,9 +107,9 @@
 		cfg.text = @"Irisin";
 		cfg.secondaryText = AnnIrisinPackage(_rootless)[@"version"];
 	} else if (index.section == 1) {
-		BOOL rootless = index.row == 1;
-		cfg.text = rootless ? @"Rootless" : NSLocalizedString(@"RootHide（推荐）", nil);
-		cfg.secondaryText = rootless ? NSLocalizedString(@"适合明确要求 Rootless 的软件包。", nil) : NSLocalizedString(@"首次安装或没有特殊要求时选择。", nil);
+		BOOL rootless = index.row == 0;
+		cfg.text = rootless ? NSLocalizedString(@"Rootless（推荐）", nil) : @"RootHide";
+		cfg.secondaryText = rootless ? NSLocalizedString(@"首次安装或没有特殊要求时选择。", nil) : NSLocalizedString(@"适合明确要求 RootHide 的软件包。", nil);
 		cell.accessoryType = _rootless == rootless ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
 		cell.accessibilityTraits |= UIAccessibilityTraitButton;
 		if (_rootless == rootless) cell.accessibilityTraits |= UIAccessibilityTraitSelected;
@@ -132,8 +136,8 @@
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)index
 {
 	[tableView deselectRowAtIndexPath:index animated:NO];
-	if (_transfer || index.section != 1 || _rootless == (index.row == 1)) return;
-	_rootless = index.row == 1;
+	if (_transfer || index.section != 1 || _rootless == (index.row == 0)) return;
+	_rootless = index.row == 0;
 	[self updateControls];
 }
 
@@ -148,7 +152,7 @@
 	if (!pkg || !self.onVerified) return;
 	NSString *extra = _ownGoal ? NSLocalizedString(@"同时安装 OwnGoal 基础包，包含 OpenSSH 和附加应用。apt.owngoal.dev 未提供可验证的发布签名。依赖的下载量和空间另计。", nil) : NSLocalizedString(@"仅下载 Irisin。", nil);
 	NSString *message = [NSString stringWithFormat:NSLocalizedString(@"%@ · Irisin %@\n从 GitHub 的 Lakr233/Irisin 项目下载 %.2f MB，应用约占 20 MB。下载后校验文件长度和 SHA-256。\n\n%@\n\nIrisin 采用 MIT 许可，其他软件包遵循各自许可。请只安装可信来源的软件包。", nil),
-	    _rootless ? @"Rootless" : @"RootHide", pkg[@"version"], [pkg[@"size"] doubleValue] / 1e6, extra];
+	    _rootless ? NSLocalizedString(@"Rootless（推荐）", nil) : @"RootHide", pkg[@"version"], [pkg[@"size"] doubleValue] / 1e6, extra];
 	UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"确认安装", nil) message:message preferredStyle:UIAlertControllerStyleAlert];
 	[alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"返回修改", nil) style:UIAlertActionStyleCancel handler:nil]];
 	[alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"下载并安装", nil) style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {

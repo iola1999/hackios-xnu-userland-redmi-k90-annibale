@@ -90,6 +90,22 @@ void ann_sm_parse_bootargs(const char *bootargs, bool *out_safemode, bool *out_s
 /* Returns true if proc_name is in the 21-process critical system denylist. */
 bool ann_sm_is_process_denylisted(const char *proc_name);
 
+/*
+ * installd and mobileactivationd stay on the hard denylist for every other
+ * caller, but their tweak loading is permitted while tweaks are enabled and
+ * neither boot nor crash-loop Safe Mode is active.
+ */
+bool ann_sm_is_tweak_conditional_process(const char *proc_name);
+
+/*
+ * Returns true when proc_name may load third-party tweaks in the given state.
+ * Hard-denylisted processes always return false, except the two conditional
+ * processes above. tweaks_enabled is the caller's combined gate (rootless
+ * flag, tweaks flag, and an installed injector); no Safe Mode flag may be set.
+ */
+bool ann_sm_tweaks_allowed_for_process(const char *proc_name, bool tweaks_enabled,
+    bool boot_safemode, bool crash_safemode);
+
 /* SpringBoard crash-loop Safe Mode state machine (event-driven, zero polling). */
 int  ann_sm_on_sb_boot(const char *state_path, const char *active_path,
     int64_t now_sec, int32_t pid, bool *out_tripped, struct ann_sm_active_info *out_active);

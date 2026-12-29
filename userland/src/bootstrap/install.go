@@ -34,6 +34,7 @@ type installation struct {
 	inboxUID                            uint32
 	layout                              string
 	run                                 func(string, ...string) ([]byte, error)
+	appleAuth                           []byte
 }
 
 func invoke(name string, args ...string) ([]byte, error) {
@@ -374,38 +375,50 @@ func (in installation) install(parent *os.Root, version string) (err error) {
 	return parent.Rename(stageDir, storeDir)
 }
 
+func (in installation) lockedBase() (*os.Root, *os.File, error) {
+	st, err := os.Lstat(in.base)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return nil, nil, errors.New("untrusted installation directory")
+	}
+	parent, err := os.OpenRoot(in.base)
+	if err != nil {
+		return nil, nil, err
+	}
+	if opened, e := parent.Stat("."); e != nil || !os.SameFile(st, opened) {
+		parent.Close()
+		return nil, nil, errors.New("installation directory changed")
+	}
+	lock, err := parent.OpenFile(".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		parent.Close()
+		return nil, nil, err
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		parent.Close()
+		return nil, nil, err
+	}
+	return parent, lock, nil
+}
+
 func (in installation) execute(action string) error {
 	if action == "install" {
 		if err := os.Mkdir(in.base, 0755); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 	}
-	st, err := os.Lstat(in.base)
+	parent, lock, err := in.lockedBase()
 	if err != nil {
 		if action == "remove" && errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	if !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
-		return errors.New("untrusted installation directory")
-	}
-	parent, err := os.OpenRoot(in.base)
-	if err != nil {
-		return err
-	}
 	defer parent.Close()
-	if opened, e := parent.Stat("."); e != nil || !os.SameFile(st, opened) {
-		return errors.New("installation directory changed")
-	}
-	lock, err := parent.OpenFile(".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return err
-	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return err
-	}
 	if action == "remove" {
 		if err = in.cleanStage(parent); err != nil {
 			return err
@@ -445,6 +458,13 @@ func main() {
 		inbox: "/private/var/tmp/annibale-jb-stage", roothideParent: roothideParentDefault, inboxUID: 501, run: invoke}
 	if err := in.dispatch(os.Args[1]); err != nil {
 		// Return a bounded failure class. No archive names, user paths or subprocess output cross IPC.
+		if os.Args[1] == "install-apple-auth" || os.Args[1] == "remove-apple-auth" {
+			message := err.Error()
+			if len(message) > 160 {
+				message = message[:160]
+			}
+			fmt.Fprintln(os.Stderr, "error: "+message)
+		}
 		switch {
 		case errors.Is(err, syscall.ENOSPC):
 			os.Exit(10)

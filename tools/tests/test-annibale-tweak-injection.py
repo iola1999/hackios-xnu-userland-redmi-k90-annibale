@@ -12,6 +12,7 @@
 """
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,39 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 APPS = ROOT / "userland/src/apps"
 INJECT = ROOT / "userland/src/inject"
+BUILD_SH = ROOT / "userland/build.sh"
+
+AUTHCOMPAT_DAEMONS = [
+    "akd", "accountsd", "appleaccountd", "cdpd", "cloudd", "apsd", "ind",
+    "identityservicesd", "familycircled", "mobileactivationd", "appstored",
+    "installd", "amsaccountsd", "itunesstored", "amsengagementd", "storekitd",
+    "jetpackassetd", "weatherd", "WeatherWidget",
+]
+
+
+def default_inject_conf() -> list[str]:
+    """Return the lines build.sh hands to kern.exec_inject for the default INJECT."""
+    text = BUILD_SH.read_text()
+    m = re.search(r'INJECT=\$\{INJECT-"(.*?)"\}', text, re.S)
+    assert m is not None, "build.sh default INJECT block not found"
+    lines = m.group(1).splitlines()
+    m = re.search(r'^INJECT="\$INJECT\n(.*?)"$', text, re.M | re.S)
+    assert m is not None, "build.sh unconditional INJECT append block not found"
+    lines += m.group(1).splitlines()
+    return lines
+
+
+def check_default_inject_clause() -> str:
+    lines = default_inject_conf()
+    conf = ";".join(lines)
+    assert len(conf) + 1 <= 4094, f"kern.exec_inject default config too long: {len(conf) + 1}"
+    clause = [ln for ln in lines if ln.startswith("/annibale/lib/libannibale-tweaks.dylib ")]
+    assert len(clause) == 1, "expected exactly one fixed libannibale-tweaks clause"
+    tokens = clause[0].split()[1:]
+    missing = [d for d in AUTHCOMPAT_DAEMONS if d not in tokens]
+    assert not missing, f"fixed tweaks clause missing AuthCompat targets: {missing}"
+    assert len(tokens) == len(set(tokens)), "duplicate target in fixed tweaks clause"
+    return conf
 
 HARNESS_C = r'''
 #include <assert.h>
@@ -93,6 +127,18 @@ static void test_exec_inject_builder_and_budget(void) {
 	    "/annibale/lib/libannibale-tweaks.dylib AppStore MobileSafari akd";
 	assert(strcmp(out, expected) == 0);
 
+	/* installd/mobileactivationd are admitted while tweaks are active; other hard denials stay. */
+	const char *cond_targets[] = {
+		"installd", "mobileactivationd", "securityd", "lsd", "containermanagerd", "akd",
+	};
+	char cond_out[4096];
+	assert(ann_exec_inject_build(base, ANN_TWEAKS_DYLIB_PATH, cond_targets, 6,
+	    cond_out, sizeof(cond_out), &emitted) == 0);
+	assert(emitted == 3);
+	assert(strstr(cond_out, "; /annibale/lib/libannibale-tweaks.dylib akd installd mobileactivationd") != NULL);
+	assert(strstr(cond_out, "securityd") == NULL && strstr(cond_out, "lsd") == NULL);
+	assert(strstr(cond_out, "containermanagerd") == NULL);
+
 	/* Re-running build is idempotent (strips prior tweaks clause first). */
 	char out2[4096];
 	const char *targets2[] = { "Weather" };
@@ -144,6 +190,22 @@ static void test_exec_inject_builder_and_budget(void) {
 static bool mock_has_class(const char *cls, void *ctx) {
 	const char *present = (const char *)ctx;
 	return present != NULL && cls != NULL && strcmp(cls, present) == 0;
+}
+
+static bool clause_has_token(const char *conf, const char *lib, const char *tok) {
+	const char *p = strstr(conf, lib);
+	if (p == NULL) return false;
+	const char *end = strchr(p, ';');
+	if (end == NULL) end = p + strlen(p);
+	const char *cur = p + strlen(lib);
+	size_t tlen = strlen(tok);
+	while (cur < end) {
+		while (cur < end && (*cur == ' ' || *cur == '\t')) cur++;
+		const char *s = cur;
+		while (cur < end && *cur != ' ' && *cur != '\t' && *cur != ';') cur++;
+		if ((size_t)(cur - s) == tlen && memcmp(s, tok, tlen) == 0) return true;
+	}
+	return false;
 }
 
 static CFDictionaryRef load_plist_dict(const char *path) {
@@ -228,6 +290,98 @@ static void test_cf_plists_and_scanner(const char *tmp) {
 	assert(strcmp(targets[0], "BinaryAppExec") == 0);
 	assert(strcmp(targets[1], "MobileSafari") == 0);
 	assert(strcmp(targets[2], "akd") == 0);
+
+	/* AuthCompat-shaped Mode=Any filter: every Executable daemon is collected
+	   regardless of Bundles, together with bundle-resolved app executables. */
+	static const char *const daemons[] = {
+		"akd", "accountsd", "appleaccountd", "cdpd", "cloudd", "apsd", "ind",
+		"identityservicesd", "familycircled", "mobileactivationd", "appstored",
+		"installd", "amsaccountsd", "itunesstored", "amsengagementd", "storekitd",
+		"jetpackassetd", "weatherd", "WeatherWidget",
+	};
+	char xml[4096];
+	size_t xpos = 0;
+	xpos += (size_t)snprintf(xml + xpos, sizeof(xml) - xpos,
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<plist version=\"1.0\"><dict><key>Filter</key><dict>"
+	    "<key>Mode</key><string>Any</string><key>Executables</key><array>");
+	for (size_t i = 0; i < sizeof(daemons) / sizeof(daemons[0]); i++) {
+		xpos += (size_t)snprintf(xml + xpos, sizeof(xml) - xpos, "<string>%s</string>", daemons[i]);
+	}
+	xpos += (size_t)snprintf(xml + xpos, sizeof(xml) - xpos,
+	    "</array><key>Bundles</key><array><string>com.apple.Preferences</string>"
+	    "<string>com.apple.AppStore</string></array></dict></dict></plist>\n");
+	assert(xpos < sizeof(xml));
+	char tweak_dir2[768], path[768];
+	snprintf(tweak_dir2, sizeof(tweak_dir2), "%s/procursus/usr/lib/TweakInject", tmp);
+	snprintf(path, sizeof(path), "%s/AuthCompat.dylib", tweak_dir2);
+	FILE *f = fopen(path, "wb"); assert(f != NULL); fputs("authcompat", f); fclose(f);
+	snprintf(path, sizeof(path), "%s/AuthCompat.plist", tweak_dir2);
+	f = fopen(path, "wb"); assert(f != NULL); fputs(xml, f); fclose(f);
+	static const char *const app_ids[][2] = {
+		{ "Preferences", "com.apple.Preferences" },
+		{ "AppStore", "com.apple.AppStore" },
+	};
+	for (size_t i = 0; i < 2; i++) {
+		char appdir[768], info[900];
+		snprintf(appdir, sizeof(appdir), "%s/SystemApps/%s.app", tmp, app_ids[i][0]);
+		assert(mkdir(appdir, 0755) == 0);
+		snprintf(info, sizeof(info), "%s/Info.plist", appdir);
+		f = fopen(info, "wb"); assert(f != NULL);
+		fprintf(f, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		    "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>%s</string>"
+		    "<key>CFBundleExecutable</key><string>%s</string></dict></plist>\n",
+		    app_ids[i][1], app_ids[i][0]);
+		fclose(f);
+	}
+
+	ann_exec_inject_collect_targets(&jb, &opts, targets, ANN_EXEC_INJECT_MAX_TARGETS, &ntargets);
+	assert(ntargets == 23);
+	for (size_t i = 0; i < sizeof(daemons) / sizeof(daemons[0]); i++) {
+		bool found = false;
+		for (size_t k = 0; k < ntargets; k++) {
+			if (strcmp(targets[k], daemons[i]) == 0) found = true;
+		}
+		assert(found);
+	}
+	bool has_prefs = false, has_store = false;
+	for (size_t k = 0; k < ntargets; k++) {
+		if (strcmp(targets[k], "Preferences") == 0) has_prefs = true;
+		if (strcmp(targets[k], "AppStore") == 0) has_store = true;
+	}
+	assert(has_prefs && has_store);
+
+	/* Dynamic rebuild against the default build.sh config: the fixed clause is
+	   replaced by one dynamic clause, deduplicated and within the 4094-byte cap. */
+	char confpath[768];
+	snprintf(confpath, sizeof(confpath), "%s/inject_conf.txt", tmp);
+	size_t base_len = 0;
+	uint8_t *raw = ann_exec_inject_read_file_nofollow(confpath, 4095u, &base_len);
+	assert(raw != NULL && base_len > 0 && base_len < 4096u);
+	char base[4096];
+	memcpy(base, raw, base_len);
+	base[base_len] = '\0';
+	free(raw);
+	const char *ptrs[ANN_EXEC_INJECT_MAX_TARGETS];
+	for (size_t k = 0; k < ntargets; k++) ptrs[k] = targets[k];
+	char built[4096];
+	size_t emitted = 0;
+	assert(ann_exec_inject_build(base, ANN_TWEAKS_DYLIB_PATH, ptrs, ntargets,
+	    built, sizeof(built), &emitted) == 0);
+	assert(emitted == ntargets);
+	assert(strlen(built) <= ANN_EXEC_INJECT_MAX_LEN);
+	int lib_count = 0;
+	for (const char *p = built; (p = strstr(p, ANN_TWEAKS_DYLIB_PATH)) != NULL;
+	    p += strlen(ANN_TWEAKS_DYLIB_PATH)) {
+		lib_count++;
+	}
+	assert(lib_count == 1);
+	for (size_t i = 0; i < sizeof(daemons) / sizeof(daemons[0]); i++) {
+		assert(clause_has_token(built, ANN_TWEAKS_DYLIB_PATH, daemons[i]));
+	}
+	assert(clause_has_token(built, ANN_TWEAKS_DYLIB_PATH, "Preferences"));
+	assert(clause_has_token(built, ANN_TWEAKS_DYLIB_PATH, "AppStore"));
+	assert(!clause_has_token(built, ANN_TWEAKS_DYLIB_PATH, "annibale-bootstrap"));
 	puts("  [PASS] CoreFoundation XML/binary plist Filter & dynamic target scanner");
 }
 #endif
@@ -318,6 +472,7 @@ def populate_fixtures(tmpdir: Path) -> None:
         {"CFBundleIdentifier": "com.example.bintest", "CFBundleExecutable": "BinaryAppExec"},
         binary=True,
     )
+    (tmpdir / "inject_conf.txt").write_text(check_default_inject_clause())
 
 
 def verify_arm64e_links(tmpdir: Path) -> None:
@@ -375,6 +530,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="annibale-tweak-inject-test-") as td:
         tmpdir = Path(td)
         populate_fixtures(tmpdir)
+        print("  [PASS] build.sh default INJECT fixed tweaks clause & 4094-byte config budget")
         harness = tmpdir / "harness.c"
         binary = tmpdir / "harness"
         harness.write_text(HARNESS_C)

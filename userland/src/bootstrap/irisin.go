@@ -123,7 +123,7 @@ func (in installation) expandIrisin(stage *os.Root, deb []byte, firmware string)
 			return errors.New("Irisin control mismatch")
 		}
 	}
-	reader, err := xzStream(data)
+	reader, err := debStream(data)
 	if err != nil {
 		return err
 	}
@@ -177,6 +177,19 @@ func (in installation) dispatch(action string) error {
 		return nil
 	case "install", "remove":
 		return in.execute(action)
+	case "install-apple-auth":
+		version, err := in.appleAuthInstall()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("OK version=%s\n", version)
+		return nil
+	case "remove-apple-auth":
+		if err := in.appleAuthRemove(); err != nil {
+			return err
+		}
+		fmt.Println("OK")
+		return nil
 	case "irisin-rootless":
 		in.layout = "Rootless"
 	case "irisin-roothide":

@@ -1,11 +1,15 @@
 /* The socket thread owns the job slot. The worker owns a duplicate of the
  * requesting socket so it never delays replies to other clients. */
+#ifdef ANN_SETTINGSD_NO_DARWIN_IO
+static int package_peer_test_deny;
+#endif
+
 static bool
 package_peer_allowed(int fd)
 {
 #ifdef ANN_SETTINGSD_NO_DARWIN_IO
 	(void)fd;
-	return true;
+	return !package_peer_test_deny;
 #else
 	uid_t uid;
 	gid_t gid;
@@ -69,7 +73,8 @@ route_package_request(struct ann_daemon_ctx *ctx, int fd, const char *req)
 	if (!argc) return false;
 	static const char *const actions[] = {
 	    "INSTALL_JB", "WIPE_JB", "ARCHIVE_JB", "RESTORE_JB",
-	    "INSTALL_IRISIN_ROOTLESS", "INSTALL_IRISIN_ROOTHIDE", "INSTALL_OWNGOAL"
+	    "INSTALL_IRISIN_ROOTLESS", "INSTALL_IRISIN_ROOTHIDE", "INSTALL_OWNGOAL",
+	    "INSTALL_APPLE_AUTH", "REMOVE_APPLE_AUTH"
 	};
 	const char *action = NULL;
 	for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
@@ -77,13 +82,16 @@ route_package_request(struct ann_daemon_ctx *ctx, int fd, const char *req)
 	}
 	bool toggle = !strcmp(args[0], "SET_JB") || !strcmp(args[0], "SET_TWEAKS") ||
 	    !strcmp(args[0], "LIST_JB_DAEMONS") || !strcmp(args[0], "SET_JB_DAEMON") ||
-	    !strcmp(args[0], "RESPRING");
+	    !strcmp(args[0], "RESPRING") || !strcmp(args[0], "GET_APPLE_AUTH") ||
+	    !strcmp(args[0], "GET_JB_PROGRESS");
 	if (!action && !toggle) return false;
 	if (!package_peer_allowed(fd)) {
 		const char denied[] = "ERR 13 permission_denied\n";
 		(void)write_all(fd, denied, sizeof(denied) - 1);
 		return true;
 	}
+	/* Read-only status queries stay on the socket thread and answer during package jobs. */
+	if (!strcmp(args[0], "GET_APPLE_AUTH") || !strcmp(args[0], "GET_JB_PROGRESS")) return false;
 	if (__atomic_load_n(&ctx->package_busy, __ATOMIC_ACQUIRE)) {
 		const char busy[] = "ERR 16 package_busy\n";
 		(void)write_all(fd, busy, sizeof(busy) - 1);

@@ -3,6 +3,65 @@
 #include "control_app_download.inc"
 #include "control_app_irisin.inc"
 
+/* ANN_JB_PROGRESS_CLIENT_BEGIN */
+static BOOL AnnJBProgressUnsigned(NSString *text, NSInteger *out)
+{
+	if (![text isKindOfClass:NSString.class] || text.length == 0 || text.length > 6) return NO;
+	if ([text rangeOfCharacterFromSet:[NSCharacterSet decimalDigitCharacterSet].invertedSet].location != NSNotFound) return NO;
+	NSInteger value = text.integerValue;
+	if (value < 0 || value > 65536) return NO;
+	if (out != NULL) *out = value;
+	return YES;
+}
+
+@implementation AnnibaleSettingsClient (JBProgress)
+
+- (void)fetchJBProgressWithCompletion:(AnnibaleJBProgressCompletion)completion
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSString *err = nil;
+		NSString *resp = [AnnibaleSettingsClient request:@"GET_JB_PROGRESS" timeout:2 errorOut:&err];
+		NSInteger step = 0, total = 0;
+		BOOL done = NO;
+		NSString *failure = nil;
+		if (resp != nil && [resp hasPrefix:@"OK "]) {
+			NSRange nl = [resp rangeOfString:@"\n"];
+			NSString *line = nl.location == NSNotFound ? [resp substringFromIndex:3]
+			    : [resp substringWithRange:NSMakeRange(3, nl.location - 3)];
+			NSMutableDictionary<NSString *, NSString *> *fields = [NSMutableDictionary dictionary];
+			for (NSString *token in [line componentsSeparatedByString:@" "]) {
+				NSRange eq = [token rangeOfString:@"="];
+				if (eq.location == NSNotFound || eq.location == 0) continue;
+				fields[[token substringToIndex:eq.location]] = [token substringFromIndex:eq.location + 1];
+			}
+			NSInteger parsedStep = 0, parsedTotal = 0;
+			NSString *doneText = fields[@"done"];
+			if (AnnJBProgressUnsigned(fields[@"step"], &parsedStep) &&
+			    AnnJBProgressUnsigned(fields[@"total"], &parsedTotal) &&
+			    ([doneText isEqualToString:@"0"] || [doneText isEqualToString:@"1"]) &&
+			    parsedStep <= parsedTotal) {
+				step = parsedStep;
+				total = parsedTotal;
+				done = [doneText isEqualToString:@"1"];
+			} else {
+				failure = NSLocalizedString(@"控制服务返回异常响应", nil);
+			}
+		} else if (resp.length == 0) {
+			failure = err ?: NSLocalizedString(@"未连接到控制服务", nil);
+		} else {
+			failure = NSLocalizedString(@"控制服务返回异常响应", nil);
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(step, total, done, failure);
+			});
+		}
+	});
+}
+
+@end
+/* ANN_JB_PROGRESS_CLIENT_END */
+
 @implementation AnnibaleRootlessViewController {
 	AnnibaleSafeModeState *_sm;
 	AnnibaleJBState *_jb;
@@ -10,6 +69,11 @@
 	AnnibalePackageDownload *_download;
 	NSString *_activity;
 	BOOL _ready;
+	NSTimer *_ownGoalTimer;
+	NSDate *_ownGoalStart;
+	NSInteger _ownGoalStep, _ownGoalTotal;
+	BOOL _ownGoalHasProgress;
+	BOOL _ownGoalPollInFlight;
 }
 
 - (instancetype)init
@@ -69,7 +133,13 @@
 - (void)viewDidDisappear:(BOOL)animated
 {
 	[super viewDidDisappear:animated];
+	[self stopOwnGoalTimer];
 	[_download cancel];
+}
+
+- (void)dealloc
+{
+	[_ownGoalTimer invalidate];
 }
 
 - (void)setActivity:(NSString *)activity
@@ -81,12 +151,92 @@
 
 - (void)finishInstallation:(BOOL)success message:(NSString *)message
 {
+	[self stopOwnGoalTimer];
 	[self.navigationItem setHidesBackButton:NO animated:YES];
 	[self setActivity:nil];
 	[self reloadState];
 	if (message && self.view.window) {
 		[self showAlertTitle:success ? NSLocalizedString(@"无根环境已开启", nil) : NSLocalizedString(@"未能开启无根环境", nil) message:message];
 	}
+}
+
+- (NSString *)ownGoalActivityText
+{
+	NSTimeInterval elapsed = _ownGoalStart ? [[NSDate date] timeIntervalSinceDate:_ownGoalStart] : 0;
+	NSInteger seconds = elapsed > 0 ? (NSInteger)elapsed : 0;
+	NSString *clock = [NSString stringWithFormat:@"%02ld:%02ld", (long)(seconds / 60), (long)(seconds % 60)];
+	NSString *detail = nil;
+	if (_ownGoalHasProgress) {
+		detail = [NSString stringWithFormat:NSLocalizedString(@"已用时 %@ · 步骤 %ld/%ld", nil),
+		    clock, (long)_ownGoalStep, (long)_ownGoalTotal];
+	} else {
+		detail = [NSString stringWithFormat:NSLocalizedString(@"已用时 %@ · 正在逐文件解包，请勿退出或重试", nil), clock];
+	}
+	return [NSString stringWithFormat:@"%@\n%@", NSLocalizedString(@"正在安装 OwnGoal 基础包…", nil), detail];
+}
+
+- (void)stopOwnGoalTimer
+{
+	[_ownGoalTimer invalidate];
+	_ownGoalTimer = nil;
+	_ownGoalStart = nil;
+	_ownGoalHasProgress = NO;
+	_ownGoalStep = 0;
+	_ownGoalTotal = 0;
+	_ownGoalPollInFlight = NO;
+}
+
+- (void)updateOwnGoalActivity
+{
+	if (_ownGoalStart == nil || _activity == nil) return;
+	_activity = [self ownGoalActivityText];
+	if (self.tableView.numberOfSections > 1 && [self.tableView numberOfRowsInSection:1] > 0) {
+		NSIndexPath *row = [NSIndexPath indexPathForRow:0 inSection:1];
+		[self.tableView reloadRowsAtIndexPaths:@[row] withRowAnimation:UITableViewRowAnimationNone];
+	}
+}
+
+- (void)pollOwnGoalProgress
+{
+	if (_ownGoalTimer == nil || _activity == nil || _ownGoalPollInFlight) return;
+	_ownGoalPollInFlight = YES;
+	__weak typeof(self) weakSelf = self;
+	[[AnnibaleSettingsClient sharedClient] fetchJBProgressWithCompletion:^(NSInteger step, NSInteger total, __unused BOOL done, NSString *error) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		owner->_ownGoalPollInFlight = NO;
+		if (owner->_ownGoalTimer == nil || owner->_activity == nil) return;
+		if (error == nil && total > 0 && step >= 0 && step <= total) {
+			owner->_ownGoalHasProgress = YES;
+			owner->_ownGoalStep = step;
+			owner->_ownGoalTotal = total;
+		} else {
+			owner->_ownGoalHasProgress = NO;
+		}
+		[owner updateOwnGoalActivity];
+	}];
+}
+
+- (void)startOwnGoalProgress
+{
+	[self stopOwnGoalTimer];
+	_ownGoalStart = [NSDate date];
+	_ownGoalHasProgress = NO;
+	_ownGoalStep = 0;
+	_ownGoalTotal = 0;
+	_ownGoalPollInFlight = NO;
+	[self setActivity:[self ownGoalActivityText]];
+	__weak typeof(self) weakSelf = self;
+	_ownGoalTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+		typeof(self) owner = weakSelf;
+		if (!owner || owner->_activity == nil) {
+			[timer invalidate];
+			return;
+		}
+		[owner updateOwnGoalActivity];
+		[owner pollOwnGoalProgress];
+	}];
+	[self pollOwnGoalProgress];
 }
 
 - (void)openManager
@@ -103,7 +253,7 @@
 - (void)installOwnGoal
 {
 	[self.navigationItem setHidesBackButton:YES animated:YES];
-	[self setActivity:NSLocalizedString(@"正在安装 OwnGoal 基础包…", nil)];
+	[self startOwnGoalProgress];
 	[[AnnibaleSettingsClient sharedClient] installOwnGoalWithCompletion:^(BOOL ok, __unused BOOL ap, __unused BOOL rb, NSString *msg) {
 		[self finishInstallation:ok message:ok ? NSLocalizedString(@"已安装 OwnGoal 基础包。", nil) : nil];
 		if (!ok && self.view.window) {
@@ -502,6 +652,7 @@
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+		cfg.secondaryTextProperties.numberOfLines = 0;
 		if (indexPath.row == 2) {
 			cfg.text = _download ? NSLocalizedString(@"取消下载", nil) : (_jb.usesIrisin ? NSLocalizedString(@"打开 Irisin", nil) : NSLocalizedString(@"打开 Sileo", nil));
 			cfg.textProperties.color = _download ? UIColor.systemRedColor : UIColor.systemBlueColor;

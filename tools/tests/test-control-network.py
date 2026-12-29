@@ -80,7 +80,7 @@ def main():
         print("SKIP: requires Foundation")
         return
     source = (SRC / "apps/control_app_system_vc.m").read_text()
-    helpers = source[source.index("#pragma mark - Manual network"):source.index("#pragma mark - Device Info")]
+    helpers = source[source.index("#pragma mark - Manual network"):source.index("@interface AnnibaleSerialNumbersViewController")]
     with tempfile.TemporaryDirectory() as temp:
         p = Path(temp)
         (p / "check.m").write_text(helpers + HARNESS)

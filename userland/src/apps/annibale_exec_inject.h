@@ -3,8 +3,10 @@
  * rootless tweaks in annibale-settingsd.
  *
  * Scans enabled tweak Filter plists (Executables + Bundles resolved against
- * installed app Info.plist files), enforces the critical process denylist,
- * deduplicates and sorts target executable names, and maintains a single
+ * installed app Info.plist files; Mode=Any needs no special handling because
+ * both target categories are collected), enforces the critical process
+ * denylist with the installd/mobileactivationd tweak exception, deduplicates
+ * and sorts target executable names, and maintains a single
  * "; /annibale/lib/libannibale-tweaks.dylib <targets>" clause in
  * kern.exec_inject strictly within the 4094-byte kernel buffer budget.
  */
@@ -88,6 +90,18 @@ ann_exec_inject_token_valid(const char *tok)
 		}
 	}
 	return true;
+}
+
+/*
+ * Target collection and clause building only run while tweaks are effective
+ * and neither Safe Mode is active, where the conditional policy admits
+ * installd and mobileactivationd alongside ordinary processes. hard-denied
+ * processes stay excluded.
+ */
+static inline bool
+ann_exec_inject_target_denied(const char *tok)
+{
+	return !ann_sm_tweaks_allowed_for_process(tok, true, false, false);
 }
 
 static inline bool
@@ -208,7 +222,7 @@ ann_exec_inject_build(const char *cur, const char *lib_path,
 	size_t ndedup = 0;
 	for (size_t i = 0; i < ntargets && ndedup < ANN_EXEC_INJECT_MAX_TARGETS; i++) {
 		const char *t = targets[i];
-		if (!ann_exec_inject_token_valid(t) || ann_sm_is_process_denylisted(t)) {
+		if (!ann_exec_inject_token_valid(t) || ann_exec_inject_target_denied(t)) {
 			continue;
 		}
 		(void)ann_exec_inject_str_list_add(dedup, ANN_EXEC_INJECT_MAX_TARGETS, &ndedup, t);
@@ -351,7 +365,7 @@ ann_exec_inject_parse_tweak_plist(const char *path, double cf_ver,
 			char tok[ANN_EXEC_INJECT_TOKEN_MAX];
 			if (item != NULL && CFGetTypeID(item) == CFStringGetTypeID() &&
 			    CFStringGetCString((CFStringRef)item, tok, sizeof(tok), kCFStringEncodingUTF8) &&
-			    ann_exec_inject_token_valid(tok) && !ann_sm_is_process_denylisted(tok)) {
+			    ann_exec_inject_token_valid(tok) && !ann_exec_inject_target_denied(tok)) {
 				(void)ann_exec_inject_str_list_add(execs, max_execs, nexecs, tok);
 			}
 		}
@@ -476,7 +490,7 @@ ann_xml_collect_array_strings(const char *p,
 			memcpy(tok, s, slen);
 			tok[slen] = '\0';
 			if (!check_exec ||
-			    (ann_exec_inject_token_valid(tok) && !ann_sm_is_process_denylisted(tok))) {
+			    (ann_exec_inject_token_valid(tok) && !ann_exec_inject_target_denied(tok))) {
 				(void)ann_exec_inject_str_list_add(list, max_items, count, tok);
 			}
 		}
@@ -621,7 +635,7 @@ ann_exec_inject_resolve_bundles_in_dir(const char *dir_path,
 		}
 		for (size_t i = 0; i < nbundles; i++) {
 			if (strcmp(bundles[i], bid) == 0) {
-				if (ann_exec_inject_token_valid(exe) && !ann_sm_is_process_denylisted(exe)) {
+				if (ann_exec_inject_token_valid(exe) && !ann_exec_inject_target_denied(exe)) {
 					(void)ann_exec_inject_str_list_add(execs, max_execs, nexecs, exe);
 				}
 				break;

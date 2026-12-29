@@ -104,6 +104,12 @@ static int m_poll(void *op, int32_t pid) {
 	return 0;
 }
 
+static void mock_die(struct mock_proc *m, int32_t pid) {
+	for (size_t i = 0; i < m->alive_count; i++) {
+		if (m->alive_pids[i] == pid) m->alive_pids[i] = 0;
+	}
+}
+
 static void write_file(const char *path, const char *body, mode_t mode) {
 	FILE *f = fopen(path, "wb");
 	assert(f != NULL);
@@ -239,11 +245,217 @@ static void test_jb_daemons_and_respring(const char *tmp) {
 	puts("  [PASS] opt-in /var/jb/Library/LaunchDaemons confinement, Safe Mode skip, teardown & RESPRING");
 }
 
+static void write_daemon_plist(const struct ann_jb_paths *paths, const char *name,
+    const char *label, const char *program, bool keepalive) {
+	char path[768];
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/%s", paths->store_dir, name);
+	FILE *f = fopen(path, "wb");
+	assert(f != NULL);
+	fprintf(f, "<?xml version=\"1.0\"?><plist><dict><key>Label</key><string>%s</string>", label);
+	if (keepalive) fputs("<key>KeepAlive</key><true/>", f);
+	fprintf(f, "<key>ProgramArguments</key><array><string>%s</string></array></dict></plist>\n", program);
+	fclose(f);
+}
+
+static struct ann_jbd_supervise *test_find_sup(struct ann_jbd_mgr *mgr, const char *label) {
+	for (size_t i = 0; i < mgr->sup_count; i++) {
+		if (strcmp(mgr->sup[i].label, label) == 0) return &mgr->sup[i];
+	}
+	return NULL;
+}
+
+static void test_keepalive_supervision(const char *tmp) {
+	struct mock_proc mp;
+	memset(&mp, 0, sizeof(mp));
+	mp.next_pid = 6000;
+	snprintf(mp.last_bootargs, sizeof(mp.last_bootargs), "pcie=10");
+
+	struct ann_daemon_ctx ctx;
+	ann_daemon_ctx_init(&ctx);
+	snprintf(ctx.plist_path, sizeof(ctx.plist_path), "%s/ka/settings.plist", tmp);
+	snprintf(ctx.mescal_flag_path, sizeof(ctx.mescal_flag_path), "%s/ka/mescal.off", tmp);
+	snprintf(ctx.sm_state_path, sizeof(ctx.sm_state_path), "%s/ka/sb.state", tmp);
+	snprintf(ctx.sm_active_path, sizeof(ctx.sm_active_path), "%s/ka/safemode.active", tmp);
+	snprintf(ctx.jb_paths.store_dir, sizeof(ctx.jb_paths.store_dir), "%s/ka/annibale-jb/procursus", tmp);
+	snprintf(ctx.jb_paths.roothide_parent, sizeof(ctx.jb_paths.roothide_parent), "%s/ka/containers", tmp);
+	snprintf(ctx.jb_paths.jb_link, sizeof(ctx.jb_paths.jb_link), "%s/ka/jb", tmp);
+	snprintf(ctx.jb_paths.jb_flag, sizeof(ctx.jb_paths.jb_flag), "%s/ka/jb.enabled", tmp);
+	snprintf(ctx.jb_paths.tweaks_flag, sizeof(ctx.jb_paths.tweaks_flag), "%s/ka/tweaks.enabled", tmp);
+	snprintf(ctx.jbd.allow_file, sizeof(ctx.jbd.allow_file), "%s/ka/jb-daemons.enabled", tmp);
+	ctx.jbd.ops.spawn_proc = m_spawn;
+	ctx.jbd.ops.signal_proc = m_signal;
+	ctx.jbd.ops.poll_alive = m_poll;
+	ctx.jbd.ops.opaque = &mp;
+	ctx.ops.sysctl_get_str = m_get_str;
+	ctx.ops.nvram_set_str = m_nvram_set;
+	ctx.ops.manage_packages = m_manage_pkg;
+	ctx.ops.opaque = &mp;
+
+	char dir[768], path[900], resp[8192];
+	snprintf(dir, sizeof(dir), "%s/ka", tmp); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/ka/annibale-jb", tmp); assert(mkdir(dir, 0755) == 0);
+	assert(mkdir(ctx.jb_paths.store_dir, 0755) == 0);
+	snprintf(path, sizeof(path), "%s/.annibale-bootstrap", ctx.jb_paths.store_dir);
+	write_file(path, "2\n", 0644); /* ANN_JB_ROOTLESS */
+	snprintf(dir, sizeof(dir), "%s/Library", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/Library/dpkg", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(path, sizeof(path), "%s/Library/dpkg/status", ctx.jb_paths.store_dir);
+	write_file(path, "Package: dpkg\n", 0644);
+	snprintf(dir, sizeof(dir), "%s/Library/LaunchDaemons", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/usr", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/usr/libexec", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	const char *execs[] = { "idroid-anisetted", "idroid-nacd", "keepalive", "sshd", "nokeep" };
+	for (size_t i = 0; i < sizeof(execs) / sizeof(execs[0]); i++) {
+		snprintf(path, sizeof(path), "%s/usr/libexec/%s", ctx.jb_paths.store_dir, execs[i]);
+		write_file(path, "#!/bin/sh\n", 0755);
+	}
+	write_daemon_plist(&ctx.jb_paths, "com.annibale.appleauth.anisetted.plist",
+	    "com.annibale.appleauth.anisetted", "/var/jb/usr/libexec/idroid-anisetted", true);
+	write_daemon_plist(&ctx.jb_paths, "com.annibale.appleauth.nacd.plist",
+	    "com.annibale.appleauth.nacd", "/var/jb/usr/libexec/idroid-nacd", true);
+	write_daemon_plist(&ctx.jb_paths, "com.example.keepalive.plist",
+	    "com.example.keepalive", "/var/jb/usr/libexec/keepalive", true);
+	write_daemon_plist(&ctx.jb_paths, "com.openssh.sshd.plist",
+	    "com.openssh.sshd", "/var/jb/usr/libexec/sshd", false);
+	write_daemon_plist(&ctx.jb_paths, "com.annibale.appleauth.nokeep.plist",
+	    "com.annibale.appleauth.nokeep", "/var/jb/usr/libexec/nokeep", false);
+
+	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
+	assert(strstr(resp, "OK jb_enabled=1") != NULL);
+	const char *labels[] = {
+		"com.annibale.appleauth.anisetted", "com.annibale.appleauth.nacd",
+		"com.example.keepalive", "com.openssh.sshd", "com.annibale.appleauth.nokeep",
+	};
+	for (size_t i = 0; i < 5; i++) {
+		char req[160];
+		snprintf(req, sizeof(req), "SET_JB_DAEMON %s 1", labels[i]);
+		ann_settingsd_handle_request(&ctx, req, resp, sizeof(resp));
+		assert(strstr(resp, "OK label=") != NULL);
+	}
+	assert(mp.spawn_calls == 5);
+	assert(ctx.jbd.tracked_count == 5);
+	assert(ctx.jbd.sup_count == 2);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted") != NULL);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.nacd") != NULL);
+
+	/* First exit: 1 s backoff before restart. */
+	mock_die(&mp, 6001);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1001000);
+	assert(mp.spawn_calls == 5);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->failures == 1);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->next_restart_ms == 1002000);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1001999);
+	assert(mp.spawn_calls == 5);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1002000);
+	assert(mp.spawn_calls == 6);
+
+	/* Second exit doubles the backoff to 2 s. */
+	mock_die(&mp, 6006);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1002500);
+	assert(mp.spawn_calls == 6);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->failures == 2);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->next_restart_ms == 1004500);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1004499);
+	assert(mp.spawn_calls == 6);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1004500);
+	assert(mp.spawn_calls == 7);
+
+	/* Non-supervised daemons (other prefix, no KeepAlive, plain sshd) are not restarted. */
+	mock_die(&mp, 6003); mock_die(&mp, 6004); mock_die(&mp, 6005);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1005000);
+	assert(mp.spawn_calls == 7);
+	ann_settingsd_handle_request(&ctx, "LIST_JB_DAEMONS", resp, sizeof(resp));
+	assert(strstr(resp, "DAEMON com.annibale.appleauth.anisetted 1 1 6007 /var/jb/usr/libexec/idroid-anisetted") != NULL);
+	assert(strstr(resp, "DAEMON com.example.keepalive 1 0 0 /var/jb/usr/libexec/keepalive") != NULL);
+	assert(strstr(resp, "DAEMON com.openssh.sshd 1 0 0 /var/jb/usr/libexec/sshd") != NULL);
+	assert(strstr(resp, "DAEMON com.annibale.appleauth.nokeep 1 0 0 /var/jb/usr/libexec/nokeep") != NULL);
+
+	/* 60 s of uptime resets the consecutive-failure streak. */
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1064500);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->failures == 0);
+	mock_die(&mp, 6007);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1065000);
+	assert(mp.spawn_calls == 7);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->failures == 1);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted")->next_restart_ms == 1066000);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 1066000);
+	assert(mp.spawn_calls == 8);
+
+	/* nacd: 1 s, 2 s, 4 s, 8 s backoff, then the 5th consecutive failure gives up. */
+	mock_die(&mp, 6002);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2000000);
+	assert(mp.spawn_calls == 8);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2001000);
+	assert(mp.spawn_calls == 9);
+	mock_die(&mp, 6009);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2002000);
+	assert(mp.spawn_calls == 9);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2004000);
+	assert(mp.spawn_calls == 10);
+	mock_die(&mp, 6010);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2005000);
+	assert(mp.spawn_calls == 10);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2009000);
+	assert(mp.spawn_calls == 11);
+	mock_die(&mp, 6011);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2010000);
+	assert(mp.spawn_calls == 11);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2018000);
+	assert(mp.spawn_calls == 12);
+	mock_die(&mp, 6012);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 2019000);
+	assert(mp.spawn_calls == 12);
+	struct ann_jbd_supervise *nacd = test_find_sup(&ctx.jbd, "com.annibale.appleauth.nacd");
+	assert(nacd != NULL && nacd->failures == 5 && nacd->gave_up);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3000000);
+	assert(mp.spawn_calls == 12);
+	ann_settingsd_handle_request(&ctx, "LIST_JB_DAEMONS", resp, sizeof(resp));
+	assert(strstr(resp, "DAEMON com.annibale.appleauth.nacd 1 0 0 /var/jb/usr/libexec/idroid-nacd") != NULL);
+
+	/* Disabling one service stops it and removes its supervision. */
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON com.annibale.appleauth.anisetted 0", resp, sizeof(resp));
+	assert(strstr(resp, "OK label=com.annibale.appleauth.anisetted enabled=0 pid=0") != NULL);
+	assert(test_find_sup(&ctx.jbd, "com.annibale.appleauth.anisetted") == NULL);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3100000);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3200000);
+	assert(mp.spawn_calls == 12);
+
+	/* Crash-loop and boot Safe Mode stop everything and never resurrect it. */
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON com.annibale.appleauth.anisetted 1", resp, sizeof(resp));
+	assert(mp.spawn_calls == 13);
+	int kills_before = mp.kill_calls;
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, true, 3300000);
+	assert(mp.kill_calls > kills_before);
+	assert(ctx.jbd.tracked_count == 0 && ctx.jbd.sup_count == 0);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3301000);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3400000);
+	assert(mp.spawn_calls == 13);
+
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON com.annibale.appleauth.anisetted 1", resp, sizeof(resp));
+	assert(mp.spawn_calls == 14);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, true, false, 3500000);
+	assert(ctx.jbd.tracked_count == 0 && ctx.jbd.sup_count == 0);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3501000);
+	assert(mp.spawn_calls == 14);
+
+	/* Disabling rootless stops supervised daemons and prevents any retry. */
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON com.annibale.appleauth.anisetted 1", resp, sizeof(resp));
+	assert(mp.spawn_calls == 15);
+	assert(ann_jb_set_enabled(&ctx.jb_paths, false, false) == 0);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3600000);
+	assert(ctx.jbd.tracked_count == 0 && ctx.jbd.sup_count == 0);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3601000);
+	ann_jbd_supervise(&ctx.jbd, &ctx.jb_paths, false, false, 3700000);
+	assert(mp.spawn_calls == 15);
+	puts("  [PASS] KeepAlive supervision: Rootless prefix gating, backoff, failure limit, stop on disable/safe mode");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	(void)ann_settingsd_bind_socket;
 	(void)ann_settingsd_serve_fd;
 	test_jb_daemons_and_respring(argv[1]);
+	test_keepalive_supervision(argv[1]);
 	return 0;
 }
 '''

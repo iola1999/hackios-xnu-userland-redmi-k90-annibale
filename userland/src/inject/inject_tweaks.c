@@ -208,29 +208,25 @@ settingsd_rpc(const char *cmd, char *reply, size_t reply_cap)
 static bool
 tweaks_allowed_for_process(const char *name)
 {
-	if (ann_sm_is_process_denylisted(name)) {
-		return false;
-	}
 	char bootargs[2048];
 	size_t blen = sizeof(bootargs) - 1;
+	bool boot_sm = false;
 	memset(bootargs, 0, sizeof(bootargs));
 	if (sysctlbyname("kern.bootargs", bootargs, &blen, NULL, 0) == 0) {
-		bool boot_sm = false;
 		ann_sm_parse_bootargs(bootargs, &boot_sm, NULL);
-		if (boot_sm) {
-			say("annibale: tweaks: skipped %s (boot safemode)\n", name);
-			return false;
+	}
+	bool crash_sm = access(ANN_SM_ACTIVE_FILE_DEFAULT, F_OK) == 0;
+	bool tweaks_on = access(ANN_JB_FLAG_DEFAULT, F_OK) == 0 &&
+	    access(ANN_TWEAKS_FLAG_DEFAULT, F_OK) == 0 &&
+	    access("/var/jb/" ANN_JB_INJECTOR_REL, R_OK) == 0;
+	if (!ann_sm_tweaks_allowed_for_process(name, tweaks_on, boot_sm, crash_sm)) {
+		if (ann_sm_is_tweak_conditional_process(name) || !ann_sm_is_process_denylisted(name)) {
+			if (boot_sm) {
+				say("annibale: tweaks: skipped %s (boot safemode)\n", name);
+			} else if (crash_sm && tweaks_on) {
+				say("annibale: tweaks: skipped %s (crash-loop safemode active)\n", name);
+			}
 		}
-	}
-	if (access(ANN_JB_FLAG_DEFAULT, F_OK) != 0 ||
-	    access(ANN_TWEAKS_FLAG_DEFAULT, F_OK) != 0) {
-		return false;
-	}
-	if (access("/var/jb/" ANN_JB_INJECTOR_REL, R_OK) != 0) {
-		return false;
-	}
-	if (access(ANN_SM_ACTIVE_FILE_DEFAULT, F_OK) == 0) {
-		say("annibale: tweaks: skipped %s (crash-loop safemode active)\n", name);
 		return false;
 	}
 	return true;

@@ -120,6 +120,7 @@ typedef void (^AnnibaleSerialOverridesCompletion)(NSDictionary<NSString *, NSStr
 typedef void (^AnnibaleCrashListCompletion)(NSArray<AnnibaleCrashEntry *> *entries, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSString * _Nullable content, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> *entries, NSString * _Nullable errorMessage);
+typedef void (^AnnibaleJBProgressCompletion)(NSInteger step, NSInteger total, BOOL done, NSString * _Nullable errorMessage);
 
 @interface AnnibaleSettingsClient : NSObject
 
@@ -130,6 +131,8 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 @property (nonatomic, readonly, strong) AnnibaleJBState *jbState;
 
 + (instancetype)sharedClient;
+/* Low-level request against annibale-settingsd; used by the Apple Account client. */
++ (nullable NSString *)request:(NSString *)command timeout:(int)seconds errorOut:(NSString * _Nullable * _Nullable)errOut;
 
 - (struct ann_settings_state)currentState;
 - (BOOL)supportsSettingID:(enum ann_setting_id)settingID;
@@ -182,7 +185,34 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 
 @end
 
-/* View controllers implemented in control_app_{fod,island,diag,system,jb,usb}_vc.m. */
+@interface AnnibaleSettingsClient (JBProgress)
+- (void)fetchJBProgressWithCompletion:(nullable AnnibaleJBProgressCompletion)completion;
+@end
+
+@interface AnnibaleAppleAuthState : NSObject
+@property (nonatomic, assign) BOOL installed;
+@property (nonatomic, copy) NSString *version;
+@end
+
+@interface AnnibaleFairPlayStatus : NSObject
+@property (nonatomic, assign) BOOL available;
+@property (nonatomic, assign) BOOL authorized;
+@property (nonatomic, assign) NSUInteger credentials;
+@end
+
+typedef void (^AnnibaleAppleAuthStateCompletion)(AnnibaleAppleAuthState * _Nullable state, NSString * _Nullable errorMessage);
+typedef void (^AnnibaleFairPlayStatusCompletion)(AnnibaleFairPlayStatus * _Nullable status, NSString * _Nullable errorMessage);
+
+@interface AnnibaleAppleAuthClient : NSObject
++ (void)fetchStateWithCompletion:(nullable AnnibaleAppleAuthStateCompletion)completion;
++ (void)installWithCompletion:(nullable AnnibaleActionCompletion)completion;
++ (void)removeWithCompletion:(nullable AnnibaleActionCompletion)completion;
++ (void)fetchFairPlayStatusWithCompletion:(nullable AnnibaleFairPlayStatusCompletion)completion;
++ (void)importFairPlayData:(NSData *)data completion:(nullable AnnibaleActionCompletion)completion;
++ (void)eraseFairPlayWithCompletion:(nullable AnnibaleActionCompletion)completion;
+@end
+
+/* View controllers implemented in control_app_*_vc.m. */
 @interface AnnibaleFODViewController : UITableViewController
 @end
 
@@ -205,6 +235,9 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
 @end
 
 @interface AnnibaleIpaPreflightViewController : UITableViewController
+@end
+
+@interface AnnibaleAppleAuthViewController : UITableViewController
 @end
 
 extern NSString *AnnibaleUsbEnableWarningMessage(void);

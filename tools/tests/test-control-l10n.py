@@ -22,6 +22,7 @@ APPS = ROOT / "userland/src/apps"
 L10N = APPS / "control_l10n"
 
 OBJC_FILES = [
+    "control_app_apple_vc.m",
     "control_app_client.m",
     "control_app_diag_vc.m",
     "control_app_download.inc",

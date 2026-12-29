@@ -128,7 +128,8 @@ legacy_sileo_image() {
 	[ -n "${rc_jobs_src:-}" ] && [ "$rc_jobs_src" -ef jobs/rc.jobs.sileo ] && [ -d ../jb/root/var/jb ]
 }
 INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
-/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd cameracaptured Camera com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"}
+/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd cameracaptured Camera com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd
+/annibale/lib/libannibale-tweaks.dylib akd accountsd appleaccountd cdpd cloudd apsd ind identityservicesd familycircled mobileactivationd appstored installd amsaccountsd itunesstored amsengagementd storekitd jetpackassetd weatherd WeatherWidget"}
 
 [ -n "$STOREFRONT" ] && INJECT="$INJECT
 /annibale/lib/libannibale-store.dylib appstored AppStore

@@ -66,6 +66,42 @@ static NSDictionary *AnnIrisinPackage(BOOL rootless)
 	return @{@"version": version, @"name": name, @"url": url, @"size": size, @"sha256": hash};
 }
 
+/*
+ * Fixed Apple Account compatibility package manifest. Missing or invalid
+ * manifests must never trigger a download; the UI shows them as unconfigured.
+ */
+NSDictionary *AnnAppleAuthPackage(void)
+{
+	NSURL *url = [[NSBundle mainBundle] URLForResource:@"appleauth" withExtension:@"json"];
+	NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+	id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+	if (![value isKindOfClass:NSDictionary.class]) return nil;
+	NSString *version = value[@"version"];
+	NSString *name = value[@"name"];
+	NSString *urlString = value[@"url"];
+	NSNumber *size = value[@"size"];
+	NSString *hash = value[@"sha256"];
+	if (![version isKindOfClass:NSString.class] || version.length == 0 || version.length > 32 ||
+	    [version rangeOfString:@"^[0-9][0-9A-Za-z.+~-]*$" options:NSRegularExpressionSearch].length != version.length) return nil;
+	if (![@"com.annibale.appleauth" isEqual:value[@"package"]] ||
+	    ![@"iphoneos-arm64" isEqual:value[@"architecture"]]) return nil;
+	NSString *expectedName = [NSString stringWithFormat:@"com.annibale.appleauth_%@_iphoneos-arm64.deb", version];
+	if (![name isKindOfClass:NSString.class] || ![expectedName isEqual:name]) return nil;
+	if (![urlString isKindOfClass:NSString.class]) return nil;
+	NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
+	NSString *expectedPath = [NSString stringWithFormat:
+	    @"/iola1999/hackios-redmi-k90-iauth/releases/download/v%@/%@", version, name];
+	if (![components.scheme isEqual:@"https"] || ![components.host isEqual:@"github.com"] ||
+	    components.user != nil || components.password != nil || components.port != nil ||
+	    components.query != nil || components.fragment != nil ||
+	    ![components.path isEqual:expectedPath]) return nil;
+	if (![size isKindOfClass:NSNumber.class] || size.longLongValue <= 0 ||
+	    size.longLongValue > 256 * 1024 * 1024) return nil;
+	if (![hash isKindOfClass:NSString.class] || hash.length != CC_SHA256_DIGEST_LENGTH * 2 ||
+	    [hash rangeOfString:@"^[0-9a-f]{64}$" options:NSRegularExpressionSearch].length != 64) return nil;
+	return @{@"version": version, @"name": @"appleauth.deb", @"url": urlString, @"size": size, @"sha256": hash};
+}
+
 static int AnnOpenStage(BOOL create)
 {
 	if (create && mkdir(AnnStagePath, 0700) != 0 && errno != EEXIST) return -1;
@@ -104,6 +140,16 @@ static BOOL AnnClearDownloads(void)
 		NSString *name = AnnIrisinPackage(rootless)[@"name"];
 		if (name && !AnnRemoveStageFile(dir, name.fileSystemRepresentation)) ok = NO;
 	}
+	if (!AnnRemoveStageFile(dir, "appleauth.deb")) ok = NO;
+	close(dir);
+	return ok;
+}
+
+BOOL AnnRemoveAppleAuthDownload(void)
+{
+	int dir = AnnOpenStage(NO);
+	if (dir < 0) return errno == ENOENT;
+	BOOL ok = AnnRemoveStageFile(dir, "appleauth.deb");
 	close(dir);
 	return ok;
 }
@@ -135,6 +181,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 @interface AnnibalePackageDownload : NSObject <NSURLSessionDataDelegate>
 @property (atomic, assign) BOOL cancelled;
 - (instancetype)initForIrisinRootless:(BOOL)rootless;
+- (instancetype)initForAppleAuth;
 - (void)startWithProgress:(void (^)(NSString *, NSUInteger))progress
                completion:(void (^)(BOOL, NSString *))completion;
 - (void)cancel;
@@ -148,7 +195,7 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	int _dir, _fd;
 	int64_t _received, _size, _verified, _total;
 	NSInteger _lastPercent;
-	BOOL _redirected, _usingMirror, _irisin, _rootless;
+	BOOL _redirected, _usingMirror, _irisin, _rootless, _appleAuth;
 	void (^_progress)(NSString *, NSUInteger);
 	void (^_completion)(BOOL, NSString *);
 }
@@ -160,6 +207,13 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 		_irisin = YES;
 		_rootless = rootless;
 	}
+	return self;
+}
+
+- (instancetype)initForAppleAuth
+{
+	self = [super init];
+	if (self) _appleAuth = YES;
 	return self;
 }
 
@@ -192,7 +246,8 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	NSInteger percent = (NSInteger)((_verified + _received) * 100 / _total);
 	if (_lastPercent == percent) return;
 	_lastPercent = percent;
-	NSString *name = _irisin ? @"Irisin" : _index == 0 ? @"Procursus" : @"Sileo";
+	NSString *name = _appleAuth ? NSLocalizedString(@"Apple 账户兼容包", nil) :
+	    _irisin ? @"Irisin" : _index == 0 ? @"Procursus" : @"Sileo";
 	void (^update)(NSString *, NSUInteger) = _progress;
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (!self.cancelled) update(name, (NSUInteger)percent);
@@ -256,7 +311,10 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
 	_queue = [[NSOperationQueue alloc] init];
 	_queue.maxConcurrentOperationCount = 1;
 	[_queue addOperationWithBlock:^{
-		if (self->_irisin) {
+		if (self->_appleAuth) {
+			NSDictionary *item = AnnAppleAuthPackage();
+			if (item) self->_packages = @[item];
+		} else if (self->_irisin) {
 			NSDictionary *item = AnnIrisinPackage(self->_rootless);
 			if (item) self->_packages = @[item];
 		} else {
@@ -289,7 +347,8 @@ static BOOL AnnVerifyPackage(int fd, NSDictionary *package)
     completionHandler:(void (^)(NSURLRequest *))completion
 {
 	NSURL *url = request.URL;
-	if (!_completion || self.cancelled || (!_irisin && _index != 1) || _redirected || _usingMirror || response.statusCode != 302 ||
+	BOOL allowsRedirect = _appleAuth || _irisin || _index == 1;
+	if (!_completion || self.cancelled || !allowsRedirect || _redirected || _usingMirror || response.statusCode != 302 ||
 	    ![response.URL.absoluteString isEqualToString:_packages[_index][@"url"]] ||
 	    ![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"release-assets.githubusercontent.com"] ||
 	    url.user || url.password || url.port || ![request.HTTPMethod isEqualToString:@"GET"]) {

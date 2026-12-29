@@ -998,7 +998,7 @@ static int
 ann_settingsd_serve_fd(struct ann_daemon_ctx *ctx, int sfd)
 {
 	while (ctx->stop_flag == NULL || !(*ctx->stop_flag)) {
-		int cfd = accept(sfd, NULL, NULL);
+		int cfd = ann_settingsd_poll_client(ctx, sfd);
 		if (cfd < 0) {
 			if (errno == EINTR) {
 				continue;
@@ -1006,7 +1006,6 @@ ann_settingsd_serve_fd(struct ann_daemon_ctx *ctx, int sfd)
 			if (ctx->stop_flag != NULL && *ctx->stop_flag) {
 				break;
 			}
-			usleep(50000);
 			continue;
 		}
 		serve_client(ctx, cfd);

@@ -244,20 +244,70 @@ static const char *const kProcessDenylist[] = {
 	"sapd",
 };
 
+/*
+ * Third-party tweak hooks inside installd (install-time signature/MIS checks)
+ * and mobileactivationd (local activation state) are required by AuthCompat.
+ * They remain on the hard denylist above for every other caller and are
+ * admitted by ann_sm_tweaks_allowed_for_process only while tweaks are enabled
+ * and no Safe Mode is active.
+ */
+static const char *const kTweakConditionalProcesses[] = {
+	"installd",
+	"mobileactivationd",
+};
+
+static const char *
+process_basename(const char *proc_name)
+{
+	if (proc_name == NULL) {
+		return NULL;
+	}
+	const char *base = strrchr(proc_name, '/');
+	return (base != NULL) ? base + 1 : proc_name;
+}
+
 bool
 ann_sm_is_process_denylisted(const char *proc_name)
 {
 	if (proc_name == NULL || proc_name[0] == '\0') {
 		return true; /* fail closed when executable name is unknown */
 	}
-	const char *base = strrchr(proc_name, '/');
-	const char *name = (base != NULL) ? base + 1 : proc_name;
+	const char *name = process_basename(proc_name);
 	for (size_t i = 0; i < sizeof(kProcessDenylist) / sizeof(kProcessDenylist[0]); i++) {
 		if (strcmp(name, kProcessDenylist[i]) == 0) {
 			return true;
 		}
 	}
 	return false;
+}
+
+bool
+ann_sm_is_tweak_conditional_process(const char *proc_name)
+{
+	if (proc_name == NULL || proc_name[0] == '\0') {
+		return false;
+	}
+	const char *name = process_basename(proc_name);
+	for (size_t i = 0; i < sizeof(kTweakConditionalProcesses) / sizeof(kTweakConditionalProcesses[0]); i++) {
+		if (strcmp(name, kTweakConditionalProcesses[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+ann_sm_tweaks_allowed_for_process(const char *proc_name, bool tweaks_enabled,
+    bool boot_safemode, bool crash_safemode)
+{
+	if (proc_name == NULL || proc_name[0] == '\0') {
+		return false;
+	}
+	if (ann_sm_is_process_denylisted(proc_name) &&
+	    !ann_sm_is_tweak_conditional_process(proc_name)) {
+		return false;
+	}
+	return tweaks_enabled && !boot_safemode && !crash_safemode;
 }
 
 /* --- C. SpringBoard Crash-Loop Safe Mode State Machine --- */

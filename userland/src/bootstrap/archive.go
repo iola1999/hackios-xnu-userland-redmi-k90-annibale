@@ -4,6 +4,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -88,29 +89,45 @@ func verifySources(inbox string, owner uint32, items []source) ([][]byte, error)
 	return files, nil
 }
 
-// The pinned Debian package uses the standard short-name ar format.
+// The pinned Debian packages use the standard short-name ar format.
+// Sileo and Irisin ship xz members; the Apple Auth package uses gzip.
 func debParts(b []byte) (control, data []byte, err error) {
 	if !bytes.HasPrefix(b, []byte("!<arch>\n")) {
 		return nil, nil, errors.New("missing ar header")
 	}
 	b = b[8:]
-	for _, want := range []string{"debian-binary", "control.tar.xz", "data.tar.xz"} {
-		if len(b) < 60 || string(b[58:60]) != "\x60\n" || strings.TrimSuffix(strings.TrimSpace(string(b[:16])), "/") != want {
-			return nil, nil, fmt.Errorf("invalid deb member %s", want)
+	for i, allowed := range [3][]string{
+		{"debian-binary"},
+		{"control.tar.xz", "control.tar.gz"},
+		{"data.tar.xz", "data.tar.gz"},
+	} {
+		if len(b) < 60 || string(b[58:60]) != "\x60\n" {
+			return nil, nil, errors.New("invalid deb member")
+		}
+		name := strings.TrimSuffix(strings.TrimSpace(string(b[:16])), "/")
+		known := false
+		for _, want := range allowed {
+			if name == want {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return nil, nil, errors.New("invalid deb member")
 		}
 		n, e := strconv.ParseUint(strings.TrimSpace(string(b[48:58])), 10, 32)
 		b = b[60:]
 		if e != nil || n == 0 || uint64(len(b)) < n+(n&1) {
-			return nil, nil, fmt.Errorf("invalid member length for %s", want)
+			return nil, nil, fmt.Errorf("invalid member length for %s", name)
 		}
-		switch want {
-		case "debian-binary":
+		switch i {
+		case 0:
 			if string(b[:n]) != "2.0\n" {
 				return nil, nil, errors.New("unsupported deb format")
 			}
-		case "control.tar.xz":
+		case 1:
 			control = b[:n]
-		case "data.tar.xz":
+		case 2:
 			data = b[:n]
 		}
 		b = b[n+(n&1):]
@@ -121,12 +138,19 @@ func debParts(b []byte) (control, data []byte, err error) {
 	return control, data, nil
 }
 
-func xzStream(data []byte) (io.Reader, error) {
-	return (xz.ReaderConfig{DictCap: 32 << 20}).NewReader(bytes.NewReader(data))
+func debStream(data []byte) (io.Reader, error) {
+	switch {
+	case bytes.HasPrefix(data, []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}):
+		return (xz.ReaderConfig{DictCap: 32 << 20}).NewReader(bytes.NewReader(data))
+	case bytes.HasPrefix(data, []byte{0x1f, 0x8b}):
+		return gzip.NewReader(bytes.NewReader(data))
+	default:
+		return nil, errors.New("unsupported member compression")
+	}
 }
 
 func readControl(archive []byte) (string, error) {
-	r, err := xzStream(archive)
+	r, err := debStream(archive)
 	if err != nil {
 		return "", err
 	}
@@ -315,7 +339,7 @@ func unpack(root *os.Root, bootstrap, deb []byte) (string, []string, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("Procursus: %w", err)
 	}
-	x, err := xzStream(data)
+	x, err := debStream(data)
 	if err != nil {
 		return "", nil, err
 	}

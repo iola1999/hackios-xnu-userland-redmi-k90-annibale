@@ -55,6 +55,14 @@ struct mock_env {
 	int package_rc;
 	int installs;
 	int removals;
+	char last_package_action[64];
+	char mock_store_dir[512];
+	char appleauth_version[64];
+	int appleauth_write_version;
+	int kill_calls;
+	int kills_at_package;
+	int32_t killed_pids[8];
+	size_t killed_count;
 	char last_nvram_key[64];
 	char last_nvram_val[256];
 	int notify_calls;
@@ -135,9 +143,37 @@ static int m_read_serial(void *op, char *buf, size_t cap) {
 
 static int m_packages(void *op, const char *action) {
 	struct mock_env *m = op;
-	if (strcmp(action, "remove")) m->installs++;
-	else m->removals++;
+	snprintf(m->last_package_action, sizeof(m->last_package_action), "%s", action);
+	m->kills_at_package = m->kill_calls;
+	if (!strcmp(action, "remove") || !strcmp(action, "remove-apple-auth")) m->removals++;
+	else m->installs++;
+	if (m->package_rc == 0 && m->mock_store_dir[0] && !strcmp(action, "install-apple-auth") &&
+	    m->appleauth_write_version) {
+		char dir[640], path[768];
+		snprintf(dir, sizeof(dir), "%s/var", m->mock_store_dir); (void)mkdir(dir, 0755);
+		snprintf(dir, sizeof(dir), "%s/var/db", m->mock_store_dir); (void)mkdir(dir, 0755);
+		snprintf(dir, sizeof(dir), "%s/var/db/annibale-appleauth", m->mock_store_dir); (void)mkdir(dir, 0755);
+		snprintf(path, sizeof(path), "%s/var/db/annibale-appleauth/version", m->mock_store_dir);
+		FILE *f = fopen(path, "wb");
+		if (f != NULL) {
+			fputs(m->appleauth_version, f);
+			fclose(f);
+		}
+	}
+	if (m->package_rc == 0 && m->mock_store_dir[0] && !strcmp(action, "remove-apple-auth")) {
+		char path[768];
+		snprintf(path, sizeof(path), "%s/var/db/annibale-appleauth/version", m->mock_store_dir);
+		(void)unlink(path);
+	}
 	return m->package_rc;
+}
+
+static int m_signal(void *op, int32_t pid, int sig) {
+	(void)sig;
+	struct mock_env *m = op;
+	m->kill_calls++;
+	if (m->killed_count < 8) m->killed_pids[m->killed_count++] = pid;
+	return 0;
 }
 
 static int64_t m_now(void *op) {
@@ -181,6 +217,36 @@ static void test_bootargs_and_denylist(void) {
 	}
 	assert(!ann_sm_is_process_denylisted("SpringBoard"));
 	assert(!ann_sm_is_process_denylisted("MobileSafari"));
+
+	/*
+	 * Tweak loader policy: installd and mobileactivationd stay on the hard
+	 * denylist for every other caller, and load third-party tweaks only when
+	 * tweaks are enabled and neither boot nor crash-loop Safe Mode is active.
+	 */
+	const char *conditional[] = { "installd", "mobileactivationd", "/usr/libexec/installd" };
+	for (size_t i = 0; i < sizeof(conditional) / sizeof(conditional[0]); i++) {
+		const char *p = conditional[i];
+		assert(ann_sm_is_process_denylisted(p));
+		assert(ann_sm_is_tweak_conditional_process(p));
+		assert(!ann_sm_tweaks_allowed_for_process(p, false, false, false));
+		assert(!ann_sm_tweaks_allowed_for_process(p, true, true, false));
+		assert(!ann_sm_tweaks_allowed_for_process(p, true, false, true));
+		assert(!ann_sm_tweaks_allowed_for_process(p, true, true, true));
+		assert(ann_sm_tweaks_allowed_for_process(p, true, false, false));
+	}
+	const char *hard_others[] = { "securityd", "lsd", "containermanagerd", "launchd", "sapd",
+		"CommCenter" };
+	for (size_t i = 0; i < sizeof(hard_others) / sizeof(hard_others[0]); i++) {
+		assert(ann_sm_is_process_denylisted(hard_others[i]));
+		assert(!ann_sm_is_tweak_conditional_process(hard_others[i]));
+		assert(!ann_sm_tweaks_allowed_for_process(hard_others[i], true, false, false));
+	}
+	assert(!ann_sm_tweaks_allowed_for_process("akd", false, false, false));
+	assert(!ann_sm_tweaks_allowed_for_process("akd", true, true, false));
+	assert(!ann_sm_tweaks_allowed_for_process("akd", true, false, true));
+	assert(ann_sm_tweaks_allowed_for_process("akd", true, false, false));
+	assert(!ann_sm_tweaks_allowed_for_process(NULL, true, false, false));
+	assert(!ann_sm_tweaks_allowed_for_process("", true, false, false));
 
 	/* Masked serial helper. */
 	char masked[64];
@@ -727,6 +793,257 @@ static void test_roothide_managed_root(const char *tmp) {
 	puts("  [PASS] managed RootHide .jbroot-<16HEX> lifecycle, conflict checks, and safe wipe");
 }
 
+static void test_apple_auth_rpc(const char *tmp) {
+	struct mock_env env;
+	memset(&env, 0, sizeof(env));
+	struct ann_daemon_ctx ctx;
+	ann_daemon_ctx_init(&ctx);
+	snprintf(ctx.plist_path, sizeof(ctx.plist_path), "%s/aa-settings.plist", tmp);
+	snprintf(ctx.sm_state_path, sizeof(ctx.sm_state_path), "%s/aa-sb.state", tmp);
+	snprintf(ctx.sm_active_path, sizeof(ctx.sm_active_path), "%s/aa-sm.active", tmp);
+	snprintf(ctx.jb_paths.store_dir, sizeof(ctx.jb_paths.store_dir), "%s/aa/procursus", tmp);
+	snprintf(ctx.jb_paths.roothide_parent, sizeof(ctx.jb_paths.roothide_parent), "%s/aa/containers", tmp);
+	snprintf(ctx.jb_paths.jb_link, sizeof(ctx.jb_paths.jb_link), "%s/aa/var-jb", tmp);
+	snprintf(ctx.jb_paths.jb_flag, sizeof(ctx.jb_paths.jb_flag), "%s/aa/jb.enabled", tmp);
+	snprintf(ctx.jb_paths.tweaks_flag, sizeof(ctx.jb_paths.tweaks_flag), "%s/aa/tweaks.enabled", tmp);
+	snprintf(ctx.jbd.allow_file, sizeof(ctx.jbd.allow_file), "%s/aa/jbd.allow", tmp);
+	snprintf(env.mock_store_dir, sizeof(env.mock_store_dir), "%s", ctx.jb_paths.store_dir);
+	snprintf(env.appleauth_version, sizeof(env.appleauth_version), "0.7.0-k90.1\n");
+	ctx.ops.manage_packages = m_packages;
+	ctx.ops.sysctl_get_str = m_get_str;
+	ctx.ops.sysctl_set_str = m_set_str;
+	ctx.ops.opaque = &env;
+	ctx.jbd.ops.signal_proc = m_signal;
+	ctx.jbd.ops.opaque = &env;
+
+	char dir[640], fpath[768], resp[8192];
+	snprintf(dir, sizeof(dir), "%s/aa", tmp); assert(mkdir(dir, 0755) == 0);
+	assert(mkdir(ctx.jb_paths.store_dir, 0755) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/.annibale-bootstrap", ctx.jb_paths.store_dir);
+	write_file(fpath, "2\n"); /* ANN_JB_ROOTLESS */
+	snprintf(dir, sizeof(dir), "%s/Library", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/Library/dpkg", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(fpath, sizeof(fpath), "%s/Library/dpkg/status", ctx.jb_paths.store_dir);
+	write_file(fpath, "Package: dpkg\n");
+
+	/* Status before installation and while no version file exists. */
+	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=0 version=\n") == 0);
+
+	/* INSTALL requires enabled + linked Rootless store and no Safe Mode. */
+	env.package_rc = 0;
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 1 jb_not_enabled\n") == 0);
+	assert(env.installs == 0);
+	assert(ann_jb_set_enabled(&ctx.jb_paths, true, false) == 0);
+	ctx.boot_safemode = true;
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 1 safemode_active\n") == 0);
+	ctx.boot_safemode = false;
+	write_file(ctx.sm_active_path, "triggered=1\n");
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 1 safemode_active\n") == 0);
+	assert(unlink(ctx.sm_active_path) == 0);
+
+	/* Sileo layout (marker 1) is not supported for Apple Auth. */
+	snprintf(fpath, sizeof(fpath), "%s/.annibale-bootstrap", ctx.jb_paths.store_dir);
+	write_file(fpath, "1\n");
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 1 unsupported_layout\n") == 0);
+	write_file(fpath, "2\n");
+	assert(env.installs == 0);
+
+	/* Enabled flag without the /var/jb link must be rejected. */
+	assert(unlink(ctx.jb_paths.jb_link) == 0);
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 1 jb_not_enabled\n") == 0);
+	assert(ann_jb_reconcile_boot(&ctx.jb_paths, false) == 0);
+	assert(access(ctx.jb_paths.jb_link, F_OK) == 0);
+
+	/* manage_packages failure is reported without claiming an installed version. */
+	env.package_rc = 7;
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 5 apple_auth_install_failed stage=7\n") == 0);
+	assert(strcmp(env.last_package_action, "install-apple-auth") == 0);
+	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=0 version=\n") == 0);
+
+	/* Successful install runs as a package job and reads the version file it wrote. */
+	env.package_rc = 0;
+	env.appleauth_write_version = 1;
+	int sockets[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+	assert(route_package_request(&ctx, sockets[1], "INSTALL_APPLE_AUTH"));
+	assert(pthread_join(ctx.package_thread, NULL) == 0);
+	ctx.package_joinable = false;
+	ssize_t len = read(sockets[0], resp, sizeof(resp) - 1);
+	assert(len > 0); resp[len] = 0;
+	assert(strcmp(resp, "OK version=0.7.0-k90.1\n") == 0);
+	assert(strcmp(env.last_package_action, "install-apple-auth") == 0);
+	assert(!ctx.package_busy);
+	close(sockets[0]); close(sockets[1]);
+	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=1 version=0.7.0-k90.1\n") == 0);
+
+	/* Invalid version file content is treated as not installed. */
+	snprintf(fpath, sizeof(fpath), "%s/var/db/annibale-appleauth/version", ctx.jb_paths.store_dir);
+	write_file(fpath, "bad version\n");
+	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=0 version=\n") == 0);
+	write_file(fpath, "0.7.0-k90.1\n");
+
+	/* GET stays synchronous even while a package job is busy. */
+	ctx.package_busy = true;
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+	assert(!route_package_request(&ctx, sockets[1], "GET_APPLE_AUTH"));
+	ctx.package_busy = false;
+	close(sockets[0]); close(sockets[1]);
+	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=1 version=0.7.0-k90.1\n") == 0);
+
+	/* Only Control peers may call the three Apple Auth RPCs. */
+	package_peer_test_deny = 1;
+	const char *restricted[] = { "GET_APPLE_AUTH", "INSTALL_APPLE_AUTH", "REMOVE_APPLE_AUTH" };
+	int before_installs = env.installs, before_removals = env.removals;
+	for (size_t i = 0; i < 3; i++) {
+		int pair[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+		assert(route_package_request(&ctx, pair[1], restricted[i]));
+		len = read(pair[0], resp, sizeof(resp) - 1);
+		assert(len > 0); resp[len] = 0;
+		assert(strcmp(resp, "ERR 13 permission_denied\n") == 0);
+		assert(!ctx.package_busy);
+		close(pair[0]); close(pair[1]);
+	}
+	assert(env.installs == before_installs && env.removals == before_removals);
+	package_peer_test_deny = 0;
+
+	/* REMOVE stops tracked Apple Auth services first, then calls remove-apple-auth. */
+	ctx.jbd.tracked_count = 3;
+	snprintf(ctx.jbd.tracked[0].label, sizeof(ctx.jbd.tracked[0].label), "com.annibale.appleauth.anisetted");
+	ctx.jbd.tracked[0].pid = 5001;
+	snprintf(ctx.jbd.tracked[1].label, sizeof(ctx.jbd.tracked[1].label), "com.annibale.appleauth.nacd");
+	ctx.jbd.tracked[1].pid = 5002;
+	snprintf(ctx.jbd.tracked[2].label, sizeof(ctx.jbd.tracked[2].label), "com.annibale.appleauth.fairplayd");
+	ctx.jbd.tracked[2].pid = 5003;
+	ctx.jbd.sup_count = 1;
+	snprintf(ctx.jbd.sup[0].label, sizeof(ctx.jbd.sup[0].label), "com.annibale.appleauth.nacd");
+	ctx.jbd.sup[0].failures = 2;
+	env.kill_calls = 0;
+	env.killed_count = 0;
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+	assert(route_package_request(&ctx, sockets[1], "REMOVE_APPLE_AUTH"));
+	assert(pthread_join(ctx.package_thread, NULL) == 0);
+	ctx.package_joinable = false;
+	len = read(sockets[0], resp, sizeof(resp) - 1);
+	assert(len > 0); resp[len] = 0;
+	assert(strcmp(resp, "OK\n") == 0);
+	close(sockets[0]); close(sockets[1]);
+	assert(strcmp(env.last_package_action, "remove-apple-auth") == 0);
+	assert(env.kill_calls == 3 && env.kills_at_package == 3);
+	assert(env.killed_pids[0] == 5001 && env.killed_pids[1] == 5002 && env.killed_pids[2] == 5003);
+	assert(ctx.jbd.tracked_count == 0 && ctx.jbd.sup_count == 0);
+	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=0 version=\n") == 0);
+
+	/* Removal failure is reported as ERR with the bootstrap stage. */
+	env.package_rc = 9;
+	ann_settingsd_handle_request(&ctx, "REMOVE_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "ERR 5 apple_auth_remove_failed stage=9\n") == 0);
+	puts("  [PASS] Apple Auth RPC status, Rootless/safe-mode gates, peer permission & daemon stop");
+}
+
+static void test_jb_progress_rpc(const char *tmp) {
+	struct ann_daemon_ctx ctx;
+	ann_daemon_ctx_init(&ctx);
+	snprintf(ctx.jb_paths.store_dir, sizeof(ctx.jb_paths.store_dir), "%s/jp/procursus", tmp);
+	snprintf(ctx.sm_active_path, sizeof(ctx.sm_active_path), "%s/jp/sm.active", tmp);
+	char dir[640], logpath[768], resp[1024];
+	snprintf(dir, sizeof(dir), "%s/jp", tmp); assert(mkdir(dir, 0755) == 0);
+	assert(mkdir(ctx.jb_paths.store_dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/var", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/var/log", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(logpath, sizeof(logpath), "%s/var/log/irisin-install.log", ctx.jb_paths.store_dir);
+
+	/* Missing log: 0/0, unchanged by any previous job. */
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=0 total=0 done=0\n") == 0);
+
+	/* Last [N/M] wins; no completion marker yet. */
+	write_file(logpath, "[1/4] fetch\n[2/4] unpack\n[3/4] register\n");
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=3 total=4 done=0\n") == 0);
+
+	/* Both completion markers are recognized. */
+	write_file(logpath, "[1/3] a\n[2/3] b\n[2/3] again\nirisin-install exit 0\n");
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=2 total=3 done=1\n") == 0);
+	write_file(logpath, "[5/8] x\n==> completed\n");
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=5 total=8 done=1\n") == 0);
+	write_file(logpath, "==> completed\n");
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=0 total=0 done=1\n") == 0);
+
+	/* Malformed progress tokens are ignored. */
+	write_file(logpath, "starting\n[abc/def]\n[1/]\n[/4]\n[1/0]\n");
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=0 total=0 done=0\n") == 0);
+	/* A zero step with a valid total is still a valid progress token. */
+	write_file(logpath, "[0/5] preparing\n");
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=0 total=5 done=0\n") == 0);
+
+	/* Only the last 16 KiB is parsed: stale progress and completion markers
+	   beyond the tail must not leak into the answer. */
+	FILE *f = fopen(logpath, "wb");
+	assert(f != NULL);
+	fputs("[9/9] stale\n==> completed\n", f);
+	for (int i = 0; i < 17000; i++) fputc('A', f);
+	fputs("\n[4/10] near-end\n", f);
+	fclose(f);
+	resp[0] = 0;
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=4 total=10 done=0\n") == 0);
+
+	/* Tail starting mid-line still finds the next complete progress token. */
+	f = fopen(logpath, "wb");
+	assert(f != NULL);
+	for (int i = 0; i < 16382; i++) fputc('P', f);
+	fputs("[9/9] old\n[1/2] next\n", f);
+	for (int i = 0; i < 16364; i++) fputc('Q', f);
+	fclose(f);
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=1 total=2 done=0\n") == 0);
+
+	/* A symlinked log is rejected; read failure reports 0/0. */
+	assert(unlink(logpath) == 0);
+	assert(symlink("/etc/passwd", logpath) == 0);
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=0 total=0 done=0\n") == 0);
+	assert(unlink(logpath) == 0);
+
+	/* Only Control peers may call it; it stays synchronous while a package job runs. */
+	write_file(logpath, "[6/9] x\n");
+	package_peer_test_deny = 1;
+	int pair[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	assert(route_package_request(&ctx, pair[1], "GET_JB_PROGRESS"));
+	ssize_t n = read(pair[0], resp, sizeof(resp) - 1);
+	assert(n > 0); resp[n] = 0;
+	assert(strcmp(resp, "ERR 13 permission_denied\n") == 0);
+	close(pair[0]); close(pair[1]);
+	package_peer_test_deny = 0;
+	ctx.package_busy = true;
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	assert(!route_package_request(&ctx, pair[1], "GET_JB_PROGRESS"));
+	ctx.package_busy = false;
+	close(pair[0]); close(pair[1]);
+	ann_settingsd_handle_request(&ctx, "GET_JB_PROGRESS", resp, sizeof(resp));
+	assert(strcmp(resp, "OK step=6 total=9 done=0\n") == 0);
+	puts("  [PASS] GET_JB_PROGRESS tail-16KiB parsing, completion markers, permission & sync routing");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	(void)ann_settingsd_bind_socket;
@@ -737,6 +1054,8 @@ int main(int argc, char **argv) {
 	test_legacy_directory(argv[1]);
 #endif
 	test_roothide_managed_root(argv[1]);
+	test_apple_auth_rpc(argv[1]);
+	test_jb_progress_rpc(argv[1]);
 	return 0;
 }
 '''

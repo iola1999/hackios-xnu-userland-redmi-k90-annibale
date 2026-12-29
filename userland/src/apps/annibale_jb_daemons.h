@@ -14,6 +14,7 @@
 
 #include "annibale_safemode.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,6 +27,13 @@ extern "C" {
 #define ANN_JBD_DIR_REL            "Library/LaunchDaemons"
 #define ANN_JBD_MAX_DAEMONS        32u
 #define ANN_JBD_MAX_ARGS           32u
+
+/* Only iAuth's always-on services use controlled KeepAlive supervision. */
+#define ANN_JBD_KEEPALIVE_PREFIX        "com.annibale.appleauth."
+#define ANN_JBD_BACKOFF_MIN_MS          1000
+#define ANN_JBD_BACKOFF_MAX_MS          60000
+#define ANN_JBD_STABLE_UPTIME_MS        60000
+#define ANN_JBD_MAX_CONSECUTIVE_FAILURES 5u
 
 struct ann_jbd_entry {
 	char label[128];
@@ -40,6 +48,14 @@ struct ann_jbd_tracked {
 	int32_t pid;
 };
 
+struct ann_jbd_supervise {
+	char label[128];
+	uint32_t failures;
+	int64_t next_restart_ms;
+	int64_t started_ms;
+	bool gave_up;
+};
+
 struct ann_jbd_ops {
 	int (*spawn_proc)(void *opaque, const char *exec_path, char *const argv[], int32_t *out_pid);
 	int (*signal_proc)(void *opaque, int32_t pid, int sig);
@@ -52,7 +68,11 @@ struct ann_jbd_mgr {
 	char allow_file[512];
 	struct ann_jbd_tracked tracked[ANN_JBD_MAX_DAEMONS];
 	size_t tracked_count;
+	struct ann_jbd_supervise sup[ANN_JBD_MAX_DAEMONS];
+	size_t sup_count;
 	struct ann_jbd_ops ops;
+	pthread_mutex_t lock;
+	bool lock_ready;
 };
 
 void ann_jbd_mgr_init(struct ann_jbd_mgr *mgr);
@@ -66,6 +86,19 @@ int  ann_jbd_set_enabled(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *pat
     const char *label, bool enable, bool allow_start, int32_t *out_pid);
 int  ann_jbd_boot_start(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
     bool boot_safemode, bool crash_safemode, uint32_t *out_started);
+/* Stop one tracked daemon and remove its supervision so it cannot be restarted. */
+void ann_jbd_stop_label(struct ann_jbd_mgr *mgr, const char *label);
+/*
+ * Periodic KeepAlive supervision for allowlisted com.annibale.appleauth.*
+ * daemons whose plist sets KeepAlive=true. Call with a monotonic millisecond
+ * clock. It never blocks on a child process; restart backoff and the
+ * consecutive-failure limit bound spawn attempts. Disabling rootless,
+ * Safe Mode, or disabling the service stops processes and clears supervision.
+ */
+void ann_jbd_supervise(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
+    bool boot_safemode, bool crash_safemode, int64_t now_ms);
+/* Monotonic milliseconds for ann_jbd_supervise(). */
+int64_t ann_jbd_monotonic_ms(void);
 void ann_jbd_stop_all(struct ann_jbd_mgr *mgr);
 
 /* Trigger a clean SpringBoard reload (SIGTERM to UID 501 SpringBoard via sysctl KERN_PROC_ALL). */

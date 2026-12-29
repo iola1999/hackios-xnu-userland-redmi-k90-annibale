@@ -176,6 +176,7 @@ TARGETS = [
             "src/apps/control_app_diag_vc.m",
             "src/apps/control_app_system_vc.m",
             "src/apps/control_app_jb_vc.m",
+            "src/apps/control_app_apple_vc.m",
             "src/apps/control_app_usb_vc.m",
             "src/apps/control_app_ipa_vc.m",
             "src/apps/control_app_main.m",
