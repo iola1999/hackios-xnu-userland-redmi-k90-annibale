@@ -84,10 +84,12 @@ static const struct fake_string fake_strings[] = {
 	{ "WirelessBoardSerialNumber", "WBS84142UXJILQ9D" },
 	{ "DeviceColor", "1" },
 	{ "DeviceEnclosureColor", "1" },
+	{ "EthernetAddress", "00:00:00:00:00:00" },
+	{ "EthernetMacAddress", "00:00:00:00:00:00" },
 };
 
 #define SERIAL_OVERRIDES_PATH "/private/var/annibale-settings/serial-overrides.conf"
-#define MAX_OVERRIDES 12
+#define MAX_OVERRIDES 24
 static char override_keys[MAX_OVERRIDES][24];
 static char override_vals[MAX_OVERRIDES][64];
 static int override_count = -1;
@@ -98,7 +100,6 @@ load_serial_overrides(void)
 	FILE *f;
 	char line[160];
 
-	if (override_count >= 0) return;
 	override_count = 0;
 	f = fopen(SERIAL_OVERRIDES_PATH, "r");
 	if (f == NULL) return;
@@ -145,6 +146,10 @@ override_key_for_name(const char *name)
 	if (strcmp(name, "FrontIRCameraModuleSerialNumString") == 0) return "ir_camera";
 	if (strcmp(name, "FrontIRStructuredLightProjectorSerialNumString") == 0) return "dot_projector";
 	if (strcmp(name, "tritium-mando-uid") == 0) return "tritium";
+	if (strcmp(name, "DeviceColor") == 0) return "device_color";
+	if (strcmp(name, "DeviceEnclosureColor") == 0) return "enclosure_color";
+	if (strcmp(name, "EthernetAddress") == 0 ||
+	    strcmp(name, "EthernetMacAddress") == 0) return "ethernet_mac";
 	if (strcmp(name, "ScreenSn") == 0 || strcmp(name, "ScreenSn2") == 0 ||
 	    strcmp(name, "raw-panel-serial-number") == 0 ||
 	    strcmp(name, "raw-panel-serial-number-2") == 0 ||
@@ -332,8 +337,15 @@ fake_value(CFStringRef key)
 			char serial[64];
 			const char *value = fake_strings[i].value;
 
-			if (strcmp(name, "DeviceColor") != 0 && strcmp(name, "DeviceEnclosureColor") != 0) {
+			if (strcmp(name, "DeviceColor") != 0 &&
+			    strcmp(name, "DeviceEnclosureColor") != 0 &&
+			    strcmp(name, "EthernetAddress") != 0 &&
+			    strcmp(name, "EthernetMacAddress") != 0) {
 				value = component_serial_for_name(name, serial, sizeof(serial));
+			} else {
+				const char *override_key = override_key_for_name(name);
+				const char *override = override_key != NULL ? override_lookup(override_key) : NULL;
+				if (override != NULL) value = override;
 			}
 			return CFStringCreateWithCString(kCFAllocatorDefault, value, kCFStringEncodingUTF8);
 		}

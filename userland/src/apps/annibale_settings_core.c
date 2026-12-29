@@ -984,6 +984,7 @@ ann_serial_override_key_valid(const char *key)
 	static const char *const keys[] = {
 		"device_serial", "mlb_serial", "battery", "front_camera", "back_camera",
 		"display", "ir_camera", "dot_projector", "tritium", "wifi_mac", "bt_mac",
+		"device_color", "enclosure_color", "ethernet_mac",
 	};
 	size_t i;
 
@@ -1007,8 +1008,13 @@ ann_serial_override_value_valid(const char *key, const char *value)
 	if (strcmp(key, "mlb_serial") == 0) {
 		min_len = 17;
 		max_len = 18;
-	} else if (strcmp(key, "wifi_mac") == 0 || strcmp(key, "bt_mac") == 0) {
+	} else if (strcmp(key, "wifi_mac") == 0 || strcmp(key, "bt_mac") == 0 ||
+	    strcmp(key, "ethernet_mac") == 0) {
 		return ann_mac_override_valid(value);
+	} else if (strcmp(key, "device_color") == 0 || strcmp(key, "enclosure_color") == 0) {
+		min_len = 1;
+		max_len = 8;
+
 	} else {
 		min_len = 8;
 		max_len = 24;

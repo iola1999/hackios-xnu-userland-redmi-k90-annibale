@@ -769,3 +769,8 @@
 "蓝牙地址" = "Bluetooth Address";
 "输入 XX:XX:XX:XX:XX:XX 格式的 MAC 地址，重启后生效。" = "Enter a MAC address as XX:XX:XX:XX:XX:XX. Takes effect after reboot.";
 "MAC 地址需为 XX:XX:XX:XX:XX:XX 格式的大写十六进制。" = "MAC address must be 17 uppercase hexadecimal characters separated by colons.";
+"蜂窝地址" = "Cellular Address";
+"正面颜色代码" = "Front Color Code";
+"背面颜色代码" = "Back Color Code";
+"输入颜色代码（1–8 位大写字母或数字），重启后生效。" = "Enter a color code of 1–8 uppercase letters or digits. Takes effect after reboot.";
+"颜色代码需为 1–8 位大写字母或数字。" = "Color code must be 1–8 uppercase letters or digits.";

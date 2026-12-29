@@ -183,7 +183,7 @@ strip_newlines_in_place(char *s)
 	}
 }
 
-#define MAX_SERIAL_OVERRIDES 12
+#define MAX_SERIAL_OVERRIDES 16
 struct serial_override_item {
 	char key[ANN_SERIAL_OVERRIDE_KEY_LEN];
 	char value[ANN_SERIAL_OVERRIDE_VAL_LEN];
