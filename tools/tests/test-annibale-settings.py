@@ -192,6 +192,11 @@ static void test_catalog_and_validation(void) {
     assert(!ann_serial_override_valid("a1B2C3D4E5"));
     assert(!ann_serial_override_valid("A1B2C3D4E"));
     assert(!ann_serial_override_valid("A1B2C3D4E5 "));
+    assert(ann_mac_override_valid("02:11:22:33:44:55"));
+    assert(!ann_mac_override_valid("02:11:22:33:44"));
+    assert(!ann_mac_override_valid("02-11-22-33-44-55"));
+    assert(ann_serial_override_value_valid("wifi_mac", "02:11:22:33:44:55"));
+    assert(!ann_serial_override_value_valid("wifi_mac", "not-a-mac"));
 
     for (size_t i = 0; i < n; i++) {
         const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);

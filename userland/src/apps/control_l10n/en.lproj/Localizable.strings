@@ -765,3 +765,7 @@
 "已恢复全部默认序列号" = "All Default Serial Numbers Restored";
 "重启后将恢复为全部默认自动计算的序列号。" = "All automatically generated default serial numbers will be used after reboot.";
 "修改后重启生效；默认值由设备自动计算或种子派生。" = "Changes take effect after reboot; defaults come from the device or a fixed seed.";
+"Wi-Fi 地址" = "Wi-Fi Address";
+"蓝牙地址" = "Bluetooth Address";
+"输入 XX:XX:XX:XX:XX:XX 格式的 MAC 地址，重启后生效。" = "Enter a MAC address as XX:XX:XX:XX:XX:XX. Takes effect after reboot.";
+"MAC 地址需为 XX:XX:XX:XX:XX:XX 格式的大写十六进制。" = "MAC address must be 17 uppercase hexadecimal characters separated by colons.";

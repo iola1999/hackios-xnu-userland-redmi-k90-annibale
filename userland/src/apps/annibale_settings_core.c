@@ -983,7 +983,7 @@ ann_serial_override_key_valid(const char *key)
 {
 	static const char *const keys[] = {
 		"device_serial", "mlb_serial", "battery", "front_camera", "back_camera",
-		"display", "ir_camera", "dot_projector", "tritium",
+		"display", "ir_camera", "dot_projector", "tritium", "wifi_mac", "bt_mac",
 	};
 	size_t i;
 
@@ -1007,6 +1007,8 @@ ann_serial_override_value_valid(const char *key, const char *value)
 	if (strcmp(key, "mlb_serial") == 0) {
 		min_len = 17;
 		max_len = 18;
+	} else if (strcmp(key, "wifi_mac") == 0 || strcmp(key, "bt_mac") == 0) {
+		return ann_mac_override_valid(value);
 	} else {
 		min_len = 8;
 		max_len = 24;
@@ -1015,6 +1017,23 @@ ann_serial_override_value_valid(const char *key, const char *value)
 	for (i = 0; i < len; i++) {
 		unsigned char c = (unsigned char)value[i];
 		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+	}
+	return true;
+}
+
+bool
+ann_mac_override_valid(const char *mac)
+{
+	size_t i;
+
+	if (mac == NULL || strlen(mac) != 17) return false;
+	for (i = 0; i < 17; i++) {
+		unsigned char c = (unsigned char)mac[i];
+		if ((i % 3) == 2) {
+			if (c != ':') return false;
+		} else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+			return false;
+		}
 	}
 	return true;
 }

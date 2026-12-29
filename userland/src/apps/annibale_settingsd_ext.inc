@@ -302,6 +302,8 @@ serial_override_nvram_key(const char *key)
 {
 	if (strcmp(key, "device_serial") == 0) return ANN_SERIAL_NVRAM_KEY;
 	if (strcmp(key, "mlb_serial") == 0) return ANN_MLB_NVRAM_KEY;
+	if (strcmp(key, "wifi_mac") == 0) return ANN_WIFI_MAC_NVRAM_KEY;
+	if (strcmp(key, "bt_mac") == 0) return ANN_BT_MAC_NVRAM_KEY;
 	return NULL;
 }
 
@@ -391,8 +393,9 @@ serial_override_clear_impl(struct ann_daemon_ctx *ctx, const char *key, bool all
 		}
 	}
 	if (all) {
-		const char *nvkeys[] = { ANN_SERIAL_NVRAM_KEY, ANN_MLB_NVRAM_KEY };
-		for (i = 0; i < 2; i++) {
+		const char *nvkeys[] = { ANN_SERIAL_NVRAM_KEY, ANN_MLB_NVRAM_KEY,
+		    ANN_WIFI_MAC_NVRAM_KEY, ANN_BT_MAC_NVRAM_KEY };
+		for (i = 0; i < 4; i++) {
 			if (ctx->ops.nvram_set_str != NULL) {
 				(void)ctx->ops.nvram_set_str(ctx->ops.opaque, nvkeys[i], "");
 			}

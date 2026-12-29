@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <unistd.h>
 
 extern CFTypeRef MGCopyAnswer(CFStringRef key);
@@ -62,6 +63,7 @@ static const struct fake_string fake_strings[] = {
 	{ "FrontCameraSerialNumber", "NQK5734VYSMJSSARLY" },
 	{ "FrontCameraModuleSerialNumString", "NQK5734VYSMJSSARLY" },
 	{ "BackCameraModuleSerialNumString", "SJJS90TKRNPN2K8GLK" },
+	{ "BackSuperWideCameraModuleSerialNumString", "SWBFR7EJBWSQENJECX" },
 	{ "FrontIRCameraModuleSerialNumString", "JX6TD7K36VFYWCJ1Y6" },
 	{ "FrontIRStructuredLightProjectorSerialNumString", "FWL0JP0V9TMPGEY335" },
 	{ "ScreenSn", "KGEH90PLN6GDLQGRRW" },
@@ -499,14 +501,17 @@ static CFMutableDictionaryRef
 camera_dict(void)
 {
 	CFMutableDictionaryRef dict = new_dict();
-	char front[64], back[64], ir[64], dot[64];
+	char front[64], back[64], superwide[64], ir[64], dot[64];
 
 	if (dict == NULL) return NULL;
 	component_serial_for_name("FrontCameraModuleSerialNumString", front, sizeof(front));
 	component_serial_for_name("BackCameraModuleSerialNumString", back, sizeof(back));
+	component_serial_for_name("BackSuperWideCameraModuleSerialNumString", superwide, sizeof(superwide));
 	component_serial_for_name("FrontIRCameraModuleSerialNumString", ir, sizeof(ir));
 	component_serial_for_name("FrontIRStructuredLightProjectorSerialNumString", dot, sizeof(dot));
 	dict_set_string(dict, "BackCameraModuleSerialNumString", back);
+	dict_set_string(dict, "BackSuperWideCameraModuleSerialNumString", superwide);
+	dict_set_string(dict, "BackSuperWideCameraSNUM", superwide);
 	dict_set_string(dict, "FrontCameraModuleSerialNumString", front);
 	dict_set_string(dict, "FrontIRStructuredLightProjectorSerialNumString", dot);
 	dict_set_string(dict, "FrontIRCameraModuleSerialNumString", ir);
@@ -568,7 +573,7 @@ battery_dict(void)
 	CFMutableDictionaryRef shutdown = new_dict();
 	CFMutableDictionaryRef charger = new_dict();
 	CFMutableDictionaryRef adapter = new_dict();
-	long long qmax_value = 3692;
+	long long qmax_value = 3323;
 	CFNumberRef qmax_number;
 	CFArrayRef qmax_array;
 	char battery_serial[64];
@@ -585,10 +590,10 @@ battery_dict(void)
 	dict_set_number(dict, "CycleCount", 443);
 	dict_set_number(dict, "Temperature", 300);
 	dict_set_number(dict, "DesignCapacity", 3692);
-	dict_set_number(dict, "NominalChargeCapacity", 3692);
-	dict_set_number(dict, "AppleRawMaxCapacity", 3692);
+	dict_set_number(dict, "NominalChargeCapacity", 3323);
+	dict_set_number(dict, "AppleRawMaxCapacity", 3323);
 	dict_set_number(dict, "CurrentCapacity", 100);
-	dict_set_number(dict, "AppleRawCurrentCapacity", 3692);
+	dict_set_number(dict, "AppleRawCurrentCapacity", 3323);
 	dict_set_number(dict, "MaxCapacity", 100);
 	dict_set_number(dict, "BatteryPackCount", 1);
 	dict_set_bool(dict, "AtCriticalLevel", 0);
@@ -599,16 +604,16 @@ battery_dict(void)
 	dict_set_number(battery, "CycleCount", 443);
 	dict_set_number(battery, "Temperature", 300);
 	dict_set_number(battery, "DesignCapacity", 3692);
-	dict_set_number(battery, "NominalChargeCapacity", 3692);
-	dict_set_number(battery, "AppleRawMaxCapacity", 3692);
+	dict_set_number(battery, "NominalChargeCapacity", 3323);
+	dict_set_number(battery, "AppleRawMaxCapacity", 3323);
 	dict_set_number(battery, "CurrentCapacity", 100);
-	dict_set_number(battery, "AppleRawCurrentCapacity", 3692);
+	dict_set_number(battery, "AppleRawCurrentCapacity", 3323);
 	dict_set_number(battery, "BatteryHealthMetric", 90);
 	dict_set_number(battery, "DateOfFirstUse", 0);
-	dict_set_number(battery, "FullChargeCapacity", 3692);
+	dict_set_number(battery, "FullChargeCapacity", 3323);
 	dict_set_number(battery, "MaxCapacity", 100);
 	dict_set_number(lifetime, "TotalOperatingTime", 0);
-	dict_set_number(lifetime, "NCCMin", 3500);
+	dict_set_number(lifetime, "NCCMin", 3200);
 	dict_set_child(battery, "LifetimeData", lifetime);
 	dict_set_child(dict, "BatteryData", battery);
 
@@ -655,6 +660,11 @@ storage_dict(void)
 	CFMutableDictionaryRef dict = new_dict();
 	CFMutableDictionaryRef device = new_dict();
 	CFMutableDictionaryRef controller = new_dict();
+	struct statfs fs;
+	uint64_t total_bytes = 0;
+	char label[32], model[64], controller_id[64];
+	const char *nand_label;
+	unsigned long long model_capacity = 128;
 
 	if (dict == NULL || device == NULL || controller == NULL) {
 		if (dict != NULL) CFRelease(dict);
@@ -662,25 +672,54 @@ storage_dict(void)
 		if (controller != NULL) CFRelease(controller);
 		return NULL;
 	}
+	if (statfs("/private/var", &fs) == 0 && fs.f_blocks > 0) {
+		total_bytes = (uint64_t)fs.f_blocks * (uint64_t)fs.f_bsize;
+	}
+	if (total_bytes == 0) {
+		/* Fallback only when no filesystem is visible yet; keeps IORegistry well-formed. */
+		total_bytes = 128000000000ULL;
+	}
+	if (total_bytes >= 900000000000ULL) {
+		nand_label = "1TB";
+		model_capacity = 1024;
+	} else if (total_bytes >= 450000000000ULL) {
+		nand_label = "512GB";
+		model_capacity = 512;
+	} else if (total_bytes >= 220000000000ULL) {
+		nand_label = "256GB";
+		model_capacity = 256;
+	} else if (total_bytes >= 100000000000ULL) {
+		nand_label = "128GB";
+		model_capacity = 128;
+	} else if (total_bytes >= 50000000000ULL) {
+		nand_label = "64GB";
+		model_capacity = 64;
+	} else {
+		model_capacity = (total_bytes + 500000000ULL) / 1000000000ULL;
+		snprintf(label, sizeof(label), "%lluGB", model_capacity);
+		nand_label = label;
+	}
+	snprintf(model, sizeof(model), "APPLE SSD AP0%lluN", model_capacity);
+	component_serial_for_name("storage-controller", controller_id, sizeof(controller_id));
 	dict_set_string(device, "vendor-name", "Apple");
 	dict_set_string(device, "chip-id", "0x8150");
-	dict_set_string(device, "nand-marketing-name", "128GB");
+	dict_set_string(device, "nand-marketing-name", nand_label);
 	dict_set_string(device, "firmware-version", "1.0");
-	dict_set_string(device, "controller-unique-id", "APPLE128G000001");
-	dict_set_string(device, "Model Number", "APPLE SSD AP0128N");
+	dict_set_string(device, "controller-unique-id", controller_id);
+	dict_set_string(device, "Model Number", model);
 	dict_set_string(device, "msp-version", "1.0");
 	dict_set_number(device, "default-bits-per-cell", 3);
 	dict_set_number(device, "Preferred IO Size", 4096);
 	dict_set_string(controller, "vendor-name", "Apple");
 	dict_set_string(controller, "chip-id", "0x8150");
-	dict_set_string(controller, "nand-marketing-name", "128GB");
+	dict_set_string(controller, "nand-marketing-name", nand_label);
 	dict_set_string(controller, "firmware-version", "1.0");
-	dict_set_string(controller, "controller-unique-id", "APPLE128G000001");
+	dict_set_string(controller, "controller-unique-id", controller_id);
 	dict_set_string(controller, "msp-version", "1.0");
 	dict_set_number(controller, "default-bits-per-cell", 3);
 	dict_set_child(dict, "Device Characteristics", device);
 	dict_set_child(dict, "Controller Characteristics", controller);
-	dict_set_string(dict, "Model Number", "APPLE SSD AP0128N");
+	dict_set_string(dict, "Model Number", model);
 	dict_set_number(dict, "IOMaximumSegmentByteCountRead", 0x10000);
 	dict_set_number(dict, "IOMaximumSegmentByteCountWrite", 0x10000);
 	dict_set_number(dict, "IOMaximumSegmentCountRead", 16);

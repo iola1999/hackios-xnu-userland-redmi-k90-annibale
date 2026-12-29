@@ -813,6 +813,8 @@ AnnSerialFieldList(void)
 		NSString *err10 = NSLocalizedString(@"序列号需为 10 位大写字母或数字。", nil);
 		NSString *errMlb = NSLocalizedString(@"序列号需为 17–18 位大写字母或数字。", nil);
 		NSString *errPart = NSLocalizedString(@"序列号需为 8–24 位大写字母或数字。", nil);
+		NSString *noteMac = NSLocalizedString(@"输入 XX:XX:XX:XX:XX:XX 格式的 MAC 地址，重启后生效。", nil);
+		NSString *errMac = NSLocalizedString(@"MAC 地址需为 XX:XX:XX:XX:XX:XX 格式的大写十六进制。", nil);
 		fields = @[
 			@{ @"key": @"device_serial", @"title": NSLocalizedString(@"整机序列号", nil), @"note": note10, @"error": err10 },
 			@{ @"key": @"mlb_serial", @"title": NSLocalizedString(@"主板序列号", nil), @"note": noteMlb, @"error": errMlb },
@@ -823,6 +825,8 @@ AnnSerialFieldList(void)
 			@{ @"key": @"ir_camera", @"title": NSLocalizedString(@"红外摄像头序列号", nil), @"note": notePart, @"error": errPart },
 			@{ @"key": @"dot_projector", @"title": NSLocalizedString(@"点阵投影器序列号", nil), @"note": notePart, @"error": errPart },
 			@{ @"key": @"tritium", @"title": NSLocalizedString(@"快门序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"wifi_mac", @"title": NSLocalizedString(@"Wi-Fi 地址", nil), @"note": noteMac, @"error": errMac },
+			@{ @"key": @"bt_mac", @"title": NSLocalizedString(@"蓝牙地址", nil), @"note": noteMac, @"error": errMac },
 		];
 	});
 	return fields;
