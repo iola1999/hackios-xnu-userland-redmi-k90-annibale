@@ -994,29 +994,7 @@ ann_settingsd_bind_socket(const char *sock_path)
 	return sfd;
 }
 
-static int
-ann_settingsd_serve_fd(struct ann_daemon_ctx *ctx, int sfd)
-{
-	while (ctx->stop_flag == NULL || !(*ctx->stop_flag)) {
-		int cfd = ann_settingsd_poll_client(ctx, sfd);
-		if (cfd < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			if (ctx->stop_flag != NULL && *ctx->stop_flag) {
-				break;
-			}
-			continue;
-		}
-		serve_client(ctx, cfd);
-		close(cfd);
-	}
-	if (ctx->package_joinable) {
-		(void)pthread_join(ctx->package_thread, NULL);
-		ctx->package_joinable = false;
-	}
-	return 0;
-}
+#include "annibale_settingsd_wait.inc"
 
 #ifndef ANN_SETTINGSD_NO_MAIN
 

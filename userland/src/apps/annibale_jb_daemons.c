@@ -1048,6 +1048,15 @@ ann_jbd_stop_label(struct ann_jbd_mgr *mgr, const char *label)
 	jbd_unlock(mgr);
 }
 
+bool
+ann_jbd_needs_tick(struct ann_jbd_mgr *mgr)
+{
+	jbd_lock(mgr);
+	bool needed = mgr->tracked_count != 0 || mgr->sup_count != 0;
+	jbd_unlock(mgr);
+	return needed;
+}
+
 void
 ann_jbd_supervise(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
     bool boot_safemode, bool crash_safemode, int64_t now_ms)

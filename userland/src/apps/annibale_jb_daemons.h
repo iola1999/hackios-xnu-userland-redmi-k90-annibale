@@ -88,6 +88,7 @@ int  ann_jbd_boot_start(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *path
     bool boot_safemode, bool crash_safemode, uint32_t *out_started);
 /* Stop one tracked daemon and remove its supervision so it cannot be restarted. */
 void ann_jbd_stop_label(struct ann_jbd_mgr *mgr, const char *label);
+bool ann_jbd_needs_tick(struct ann_jbd_mgr *mgr);
 /*
  * Periodic KeepAlive supervision for allowlisted com.annibale.appleauth.*
  * daemons whose plist sets KeepAlive=true. Call with a monotonic millisecond

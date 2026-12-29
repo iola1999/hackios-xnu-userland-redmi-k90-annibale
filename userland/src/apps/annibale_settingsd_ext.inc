@@ -6,8 +6,6 @@
  * Included by annibale_settingsd.c to keep every C source file <= 1200 lines.
  */
 
-#include <poll.h>
-
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
 static int
 darwin_manage_packages(void *opaque, const char *action)
@@ -64,33 +62,6 @@ darwin_read_serial(void *opaque, char *buf, size_t cap)
 	return rc;
 }
 #endif
-
-/*
- * Wait for a client while servicing KeepAlive supervision. poll() returns on
- * socket activity or after one tick, so supervision never blocks RPC and RPC
- * never blocks supervision.
- */
-#define ANN_SETTINGSD_JBD_TICK_MS 250
-
-static int
-ann_settingsd_poll_client(struct ann_daemon_ctx *ctx, int sfd)
-{
-	struct pollfd pfd = { .fd = sfd, .events = POLLIN };
-	int pr = poll(&pfd, 1, ANN_SETTINGSD_JBD_TICK_MS);
-	if (ctx != NULL) {
-		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
-		ann_jbd_supervise(&ctx->jbd, &ctx->jb_paths, ctx->boot_safemode, crash_sm,
-		    ann_jbd_monotonic_ms());
-	}
-	if (pr < 0) {
-		return -1;
-	}
-	if (pr == 0 || (pfd.revents & POLLIN) == 0) {
-		errno = EAGAIN;
-		return -1;
-	}
-	return accept(sfd, NULL, NULL);
-}
 
 static int
 disable_packages(struct ann_daemon_ctx *ctx)

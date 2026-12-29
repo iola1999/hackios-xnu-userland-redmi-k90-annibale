@@ -63,13 +63,29 @@ HOST_HARNESS_C = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include "annibale_settings_core.h"
+static unsigned idle_waits, timed_waits;
+static int wait_events(int q, const struct kevent *changes, int nc, struct kevent *events,
+                       int ne, const struct timespec *timeout) {
+    if (nc == 0 && ne == 1) {
+        if (timeout) {
+            assert(timeout->tv_sec == 0 && timeout->tv_nsec == 250000000);
+            timed_waits++;
+        } else {
+            idle_waits++;
+        }
+    }
+    return kevent(q, changes, nc, events, ne, timeout);
+}
+#define kevent(...) wait_events(__VA_ARGS__)
 #include "annibale_settingsd.c"
+#undef kevent
 
 struct mock_state {
     int sysctl_int_calls;
@@ -670,6 +686,17 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     int sfd = ann_settingsd_bind_socket(ctx.sock_path);
     assert(sfd >= 0);
 
+    assert(!ann_jbd_needs_tick(&ctx.jbd));
+    ctx.jbd.tracked_count = 1;
+    assert(ann_jbd_needs_tick(&ctx.jbd));
+    ctx.jbd.tracked_count = 0;
+    ctx.jbd.sup_count = 1;
+    assert(ann_jbd_needs_tick(&ctx.jbd));
+    ctx.jbd.sup_count = 0;
+    __atomic_store_n(&ctx.package_busy, true, __ATOMIC_RELEASE);
+    void (*old_term)(int) = signal(SIGTERM, SIG_IGN);
+    assert(old_term != SIG_ERR);
+
     pthread_t th;
     struct server_thread_arg arg = { &ctx, sfd };
     assert(pthread_create(&th, NULL, server_thread, &arg) == 0);
@@ -677,6 +704,7 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     char resp[8192];
     rpc_call(ctx.sock_path, "PING\n", resp, sizeof(resp));
     assert(strcmp(resp, "OK PONG\n") == 0);
+    __atomic_store_n(&ctx.package_busy, false, __ATOMIC_RELEASE);
 
     /* SET valid runtime key */
     rpc_call(ctx.sock_path, "SET fb_overlay 2\n", resp, sizeof(resp));
@@ -907,21 +935,13 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(strstr(resp, "SET annibale_usb=0\n") != NULL);
     assert(strstr(resp, "BOOTARGS \nEND\n") != NULL);
 
-    /* Stop server cleanly without racing server exit against accept() */
-    stop = 1;
-    int wake_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (wake_fd >= 0) {
-        struct sockaddr_un waddr;
-        memset(&waddr, 0, sizeof(waddr));
-        waddr.sun_family = AF_UNIX;
-        snprintf(waddr.sun_path, sizeof(waddr.sun_path), "%s", ctx.sock_path);
-#ifdef __APPLE__
-        waddr.sun_len = (unsigned char)sizeof(waddr);
-#endif
-        (void)connect(wake_fd, (struct sockaddr *)&waddr, sizeof(waddr));
-        close(wake_fd);
-    }
+    /* The idle server must see termination without another socket request. */
+    alarm(5);
+    assert(kill(getpid(), SIGTERM) == 0);
     pthread_join(th, NULL);
+    alarm(0);
+    signal(SIGTERM, old_term);
+    assert(timed_waits && idle_waits);
     close(sfd);
     unlink(ctx.sock_path);
     puts("  [PASS] UNIX socket daemon RPC, LOCAL_PEERCRED, boot-apply & RESET_ALL");
@@ -972,6 +992,8 @@ def verify_manifest_plists() -> None:
     ):
         obj = plistlib.loads(p.read_bytes())
         assert isinstance(obj, dict) and len(obj) > 0, f"invalid plist {p}"
+    job = plistlib.loads((USERLAND / "com.annibale.settingsd.plist").read_bytes())
+    assert job["ProcessType"] == "Interactive" and job["RunAtLoad"] and job["KeepAlive"]
     ent = plistlib.loads((APPS / "control_app.entitlements").read_bytes())
     assert ent["application-identifier"] == "com.annibale.control"
     assert ent["platform-application"] is True
