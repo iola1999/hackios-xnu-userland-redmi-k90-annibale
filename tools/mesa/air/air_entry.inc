@@ -634,8 +634,23 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       NIR_PASS(_, c.nir, nir_opt_dce);
    }
 
-   if (kernel)
+   if (kernel) {
       NIR_PASS(_, c.nir, nir_lower_returns);
+   } else if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) {
+      /* Structuring an AIR switch with an unreachable default can introduce
+       * an early return. IR3 collects outputs at the common exit, so each
+       * value must dominate that exit even when only one branch stores it. */
+      bool lowered = false;
+      NIR_PASS(lowered, c.nir, nir_lower_returns);
+      if (lowered) {
+         NIR_PASS(_, c.nir, nir_lower_io_vars_to_temporaries,
+                  nir_shader_get_entrypoint(c.nir), nir_var_shader_out);
+         NIR_PASS(_, c.nir, nir_split_var_copies);
+         NIR_PASS(_, c.nir, nir_lower_var_copies);
+         NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
+         NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+      }
+   }
    /* After inlining, fragment-local arrays and stitching temporaries belong
     * to a single function. Expose their accesses to Mesa's SSA optimizations. */
    if (kernel || stage == MESA_SHADER_FRAGMENT)

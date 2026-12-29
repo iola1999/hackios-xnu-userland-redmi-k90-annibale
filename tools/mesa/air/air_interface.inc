@@ -201,7 +201,9 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
    const struct glsl_type *gt;
    unsigned comps = air_nir_components(t);
    unsigned bits = air_nir_bit_size(c, t);
-   if (air_type_is_float(air_type_scalar(t)))
+   if (bits == 1)
+      gt = glsl_vector_type(GLSL_TYPE_BOOL, comps);
+   else if (air_type_is_float(air_type_scalar(t)))
       gt = bits == 16 ? glsl_f16vec_type(comps) : glsl_vec_type(comps);
    else
       gt = glsl_vector_type(bits == 16 ? GLSL_TYPE_INT16 : GLSL_TYPE_INT, comps);
@@ -923,7 +925,10 @@ translate_input(struct air_ctx *c, const struct air_md *node,
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
       add_varying(c, name, slot, comp, comps, node);
-      c->params[param] = air_val_ssa(c, nir_load_var(&c->b, var));
+      nir_def *value = nir_load_var(&c->b, var);
+      if (air_nir_bit_size(c, t) == 8)
+         value = nir_u2u8(&c->b, value);
+      c->params[param] = air_val_ssa(c, value);
       return true;
    }
 

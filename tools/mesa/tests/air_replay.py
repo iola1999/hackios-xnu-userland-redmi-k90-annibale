@@ -1,10 +1,11 @@
 """Compile iOS Metal shaders and run a C test against the matching host AIR and NIR libraries."""
+import os
 import pathlib
 import subprocess
 import tempfile
 
 USERLAND = pathlib.Path(__file__).resolve().parents[3]
-REPLAY = USERLAND / "build/mesa-host-replay"
+REPLAY = pathlib.Path(os.environ.get("AIR_HOST_DIR", USERLAND / "build/mesa-host-replay"))
 AIR_DIR = USERLAND / "tools/mesa/air"
 
 

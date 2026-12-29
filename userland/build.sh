@@ -402,6 +402,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			;;
 		esac
 		cp "$air_lib" root/lib/libannibaleair.dylib
+		chmod 0644 root/lib/libannibaleair.dylib
 	fi
 
 	if [ -f obj/AnnibaleAudio ]; then

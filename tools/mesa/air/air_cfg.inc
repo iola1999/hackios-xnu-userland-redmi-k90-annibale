@@ -18,6 +18,16 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
 static bool emit_callee_agg_return(struct air_ctx *c, const struct air_type *t,
                                    const struct air_val *v, unsigned *fidx);
 
+/* The inter-stage slot carries a byte as a 32-bit integer. Keep its low
+ * eight bits unchanged for both signed and unsigned fragment inputs. */
+static void
+store_stage_output(struct air_ctx *c, nir_variable *var, nir_def *value)
+{
+   if (value->bit_size == 8)
+      value = nir_u2u32(&c->b, value);
+   nir_store_var(&c->b, var, value, BITFIELD_MASK(value->num_components));
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -67,8 +77,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          }
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
-         nir_store_var(&c->b, c->outputs[i].var, v->elems[i]->def,
-                       BITFIELD_MASK(v->elems[i]->def->num_components));
+         store_stage_output(c, c->outputs[i].var, v->elems[i]->def);
       }
       return true;
    }
@@ -76,7 +85,7 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: a returned value that is not a number");
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
+   store_stage_output(c, c->outputs[0].var, v->def);
    return true;
 }
 
