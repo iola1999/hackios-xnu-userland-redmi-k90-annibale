@@ -260,16 +260,16 @@ func TestAppleAuthManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if asset.Version != "0.7.0-k90.1" || asset.Package != appleAuthPackage ||
+	if asset.Version != "0.7.0-k90.2" || asset.Package != appleAuthPackage ||
 		asset.Architecture != appleAuthArchitecture ||
-		asset.Name != "com.annibale.appleauth_0.7.0-k90.1_iphoneos-arm64.deb" ||
-		asset.URL != "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.1/com.annibale.appleauth_0.7.0-k90.1_iphoneos-arm64.deb" {
+		asset.Name != "com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb" ||
+		asset.URL != "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb" {
 		t.Fatalf("unexpected embedded Apple Auth manifest: %+v", asset)
 	}
 	valid := appleAuthAsset{
-		Version: "0.7.0-k90.1", Package: appleAuthPackage, Architecture: appleAuthArchitecture,
-		Name: "com.annibale.appleauth_0.7.0-k90.1_iphoneos-arm64.deb",
-		URL:  "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.1/com.annibale.appleauth_0.7.0-k90.1_iphoneos-arm64.deb",
+		Version: "0.7.0-k90.2", Package: appleAuthPackage, Architecture: appleAuthArchitecture,
+		Name: "com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb",
+		URL:  "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb",
 		Size: 1234, SHA256: strings.Repeat("a", 64),
 	}
 	if _, err := parseAppleAuthManifest(mustAppleAuthJSON(t, valid)); err != nil {
@@ -305,7 +305,7 @@ func TestAppleAuthManifest(t *testing.T) {
 			return mustAppleAuthJSON(t, a)
 		}
 	}
-	bad["version"] = modify(func(a *appleAuthAsset) { a.Version = "v0.7.0-k90.1" })
+	bad["version"] = modify(func(a *appleAuthAsset) { a.Version = "v0.7.0-k90.2" })
 	bad["version-dotdot"] = modify(func(a *appleAuthAsset) { a.Version = "0.7..1" })
 	bad["package"] = modify(func(a *appleAuthAsset) { a.Package = "com.example.other" })
 	bad["arch"] = modify(func(a *appleAuthAsset) { a.Architecture = "iphoneos-arm64e" })
@@ -341,10 +341,10 @@ func TestAppleAuthInstallUpgradeRemove(t *testing.T) {
 	env.writeStoreFile(t, "Library/LaunchDaemons/other.plist", "keep-job", 0644)
 	env.writeStoreFile(t, "Applications/Other.app/Info.plist", "keep-app", 0644)
 
-	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "gz")
+	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "gz")
 	env.stage(t, deb, manifest)
 	out, err := captureAppleAuthStdout(t, func() error { return env.in.dispatch("install-apple-auth") })
-	if err != nil || out != "OK version=0.7.0-k90.1\n" {
+	if err != nil || out != "OK version=0.7.0-k90.2\n" {
 		t.Fatalf("install: stdout=%q err=%v", out, err)
 	}
 	for rel, want := range map[string]struct {
@@ -369,12 +369,12 @@ func TestAppleAuthInstallUpgradeRemove(t *testing.T) {
 		}
 	}
 	version, _ := env.readStoreFile(t, appleAuthVersion)
-	if version != "0.7.0-k90.1\n" {
+	if version != "0.7.0-k90.2\n" {
 		t.Fatalf("version file = %q", version)
 	}
 	record, _ := env.readStoreFile(t, appleAuthRecord)
 	if !strings.Contains(record, "package="+appleAuthPackage+"\n") ||
-		!strings.Contains(record, "version=0.7.0-k90.1\n") || !strings.Contains(record, "date=") {
+		!strings.Contains(record, "version=0.7.0-k90.2\n") || !strings.Contains(record, "date=") {
 		t.Fatalf("record = %q", record)
 	}
 	filesList, _ := env.readStoreFile(t, appleAuthFiles)
@@ -454,9 +454,9 @@ func TestAppleAuthInstallUpgradeRemove(t *testing.T) {
 
 func TestAppleAuthXZPackage(t *testing.T) {
 	env := newAppleAuthTestEnv(t)
-	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "xz")
+	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "xz")
 	env.stage(t, deb, manifest)
-	if version, err := env.in.appleAuthInstall(); err != nil || version != "0.7.0-k90.1" {
+	if version, err := env.in.appleAuthInstall(); err != nil || version != "0.7.0-k90.2" {
 		t.Fatalf("xz install: %q %v", version, err)
 	}
 	if got, _ := env.readStoreFile(t, "usr/libexec/idroid-nacd"); got != "nacd-v1" {
@@ -489,7 +489,7 @@ func TestAppleAuthDistribution(t *testing.T) {
 	}
 	env := newAppleAuthTestEnv(t)
 	env.stage(t, deb, appleAuthManifest)
-	if version, err := env.in.appleAuthInstall(); err != nil || version != "0.7.0-k90.1" {
+	if version, err := env.in.appleAuthInstall(); err != nil || version != "0.7.0-k90.2" {
 		t.Fatalf("distribution install: %q %v", version, err)
 	}
 	for _, rel := range []string{
@@ -520,7 +520,7 @@ func TestAppleAuthDistribution(t *testing.T) {
 }
 
 func TestAppleAuthRejectsStagedFile(t *testing.T) {
-	deb, asset, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "gz")
+	deb, asset, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "gz")
 	tests := map[string]func(t *testing.T, env *appleAuthTestEnv, asset appleAuthAsset){
 		"checksum": func(t *testing.T, env *appleAuthTestEnv, asset appleAuthAsset) {
 			bad := asset
@@ -575,14 +575,14 @@ func TestAppleAuthRejectsStagedFile(t *testing.T) {
 
 func TestAppleAuthRejectsMetadata(t *testing.T) {
 	for name, control := range map[string]string{
-		"package":   "Package: com.example.other\nVersion: 0.7.0-k90.1\nArchitecture: iphoneos-arm64\n",
-		"arch":      "Package: com.annibale.appleauth\nVersion: 0.7.0-k90.1\nArchitecture: iphoneos-arm64e\n",
+		"package":   "Package: com.example.other\nVersion: 0.7.0-k90.2\nArchitecture: iphoneos-arm64\n",
+		"arch":      "Package: com.annibale.appleauth\nVersion: 0.7.0-k90.2\nArchitecture: iphoneos-arm64e\n",
 		"version":   "Package: com.annibale.appleauth\nVersion: 0.7.0-k90.0\nArchitecture: iphoneos-arm64\n",
-		"duplicate": "Package: com.annibale.appleauth\nVersion: 0.7.0-k90.1\nVersion: 0.7.0-k90.1\nArchitecture: iphoneos-arm64\n",
+		"duplicate": "Package: com.annibale.appleauth\nVersion: 0.7.0-k90.2\nVersion: 0.7.0-k90.2\nArchitecture: iphoneos-arm64\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newAppleAuthTestEnv(t)
-			deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", control, appleAuthBaseEntries(), "gz")
+			deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", control, appleAuthBaseEntries(), "gz")
 			env.stage(t, deb, manifest)
 			if _, err := env.in.appleAuthInstall(); err == nil {
 				t.Fatal("wrong package metadata accepted")
@@ -646,7 +646,7 @@ func TestAppleAuthRejectsUnsafeArchive(t *testing.T) {
 	for name, entries := range tests {
 		t.Run(name, func(t *testing.T) {
 			env := newAppleAuthTestEnv(t)
-			deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", entries, "gz")
+			deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", entries, "gz")
 			env.stage(t, deb, manifest)
 			if _, err := env.in.appleAuthInstall(); err == nil {
 				t.Fatal("unsafe archive accepted")
@@ -670,7 +670,7 @@ func TestAppleAuthImplicitDirectories(t *testing.T) {
 		{name: "./var/jb/", kind: tar.TypeDir, mode: 0755},
 		{name: "./var/jb/usr/libexec/tool", mode: 0755, content: "x"},
 	}
-	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", entries, "gz")
+	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", entries, "gz")
 	env.stage(t, deb, manifest)
 	if _, err := env.in.appleAuthInstall(); err != nil {
 		t.Fatal(err)
@@ -689,7 +689,7 @@ func TestAppleAuthImplicitDirectories(t *testing.T) {
 }
 
 func TestAppleAuthStoreRequirements(t *testing.T) {
-	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "gz")
+	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "gz")
 
 	t.Run("roothide", func(t *testing.T) {
 		base := t.TempDir()
@@ -771,7 +771,7 @@ func TestAppleAuthStoreRequirements(t *testing.T) {
 }
 
 func TestAppleAuthRejectsStoreSymlinks(t *testing.T) {
-	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "gz")
+	deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "gz")
 	t.Run("parent", func(t *testing.T) {
 		env := newAppleAuthTestEnv(t)
 		if err := os.Mkdir(filepath.Join(env.store, "usr"), 0755); err != nil {
@@ -823,7 +823,7 @@ func TestAppleAuthRejectsStoreSymlinks(t *testing.T) {
 func TestAppleAuthRemoveSafety(t *testing.T) {
 	t.Run("tampered-list", func(t *testing.T) {
 		env := newAppleAuthTestEnv(t)
-		deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "gz")
+		deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "gz")
 		env.stage(t, deb, manifest)
 		if _, err := env.in.appleAuthInstall(); err != nil {
 			t.Fatal(err)
@@ -852,7 +852,7 @@ func TestAppleAuthRemoveSafety(t *testing.T) {
 	})
 	t.Run("replaced-by-symlink", func(t *testing.T) {
 		env := newAppleAuthTestEnv(t)
-		deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.1", "", appleAuthBaseEntries(), "gz")
+		deb, _, manifest := buildAppleAuthDeb(t, "0.7.0-k90.2", "", appleAuthBaseEntries(), "gz")
 		env.stage(t, deb, manifest)
 		if _, err := env.in.appleAuthInstall(); err != nil {
 			t.Fatal(err)
