@@ -16,6 +16,8 @@
 @end
 NSDictionary *AnnAppleAuthPackage(void);
 BOOL AnnRemoveAppleAuthDownload(void);
+void AnnAppleAuthRefreshLatest(void (^completion)(BOOL ok));
+BOOL AnnWriteAppleAuthManifest(void);
 
 /* ANN_APPLE_AUTH_CLIENT_BEGIN */
 @implementation AnnibaleAppleAuthState
@@ -402,21 +404,23 @@ enum {
 		owner->_sm = client.safeModeState;
 		owner->_jb = client.jbState;
 		void (^loadApple)(void) = ^{
-			[AnnibaleAppleAuthClient fetchStateWithCompletion:^(AnnibaleAppleAuthState *state, NSString *error) {
-				typeof(self) owner2 = weakSelf;
-				if (!owner2) return;
-				owner2->_authState = state;
-				owner2->_authError = error;
-				[AnnibaleAppleAuthClient fetchFairPlayStatusWithCompletion:^(AnnibaleFairPlayStatus *status, NSString *statusError) {
-					typeof(self) owner3 = weakSelf;
-					if (!owner3) return;
-					owner3->_fairPlay = status;
-					owner3->_fairPlayError = statusError;
-					owner3->_refreshing = NO;
-					[owner3 updateChrome];
-					[owner3.tableView reloadData];
+			AnnAppleAuthRefreshLatest(^(__unused BOOL latestOk) {
+				[AnnibaleAppleAuthClient fetchStateWithCompletion:^(AnnibaleAppleAuthState *state, NSString *error) {
+					typeof(self) owner2 = weakSelf;
+					if (!owner2) return;
+					owner2->_authState = state;
+					owner2->_authError = error;
+					[AnnibaleAppleAuthClient fetchFairPlayStatusWithCompletion:^(AnnibaleFairPlayStatus *status, NSString *statusError) {
+						typeof(self) owner3 = weakSelf;
+						if (!owner3) return;
+						owner3->_fairPlay = status;
+						owner3->_fairPlayError = statusError;
+						owner3->_refreshing = NO;
+						[owner3 updateChrome];
+						[owner3.tableView reloadData];
+					}];
 				}];
-			}];
+			});
 		};
 		if (ok && owner->_jb.jbLinked) {
 			[client fetchJBDaemonsWithCompletion:^(NSArray<AnnibaleJBDaemonEntry *> *entries, __unused NSString *err) {
@@ -470,8 +474,8 @@ enum {
 	if ([self isBusy] || _refreshing) return;
 	NSDictionary *manifest = AnnAppleAuthPackage();
 	if (manifest == nil) {
-		[self showAlertTitle:NSLocalizedString(@"清单未配置", nil)
-		             message:NSLocalizedString(@"应用内置的安装清单缺失或无效，请更新控制应用。", nil)];
+		[self showAlertTitle:NSLocalizedString(@"无法获取最新兼容包", nil)
+		             message:NSLocalizedString(@"无法获取最新兼容包信息。请检查网络后刷新重试。", nil)];
 		return;
 	}
 	if (![self rootlessReady]) {
@@ -524,6 +528,11 @@ enum {
 - (void)installVerifiedPackage
 {
 	NSString *version = AnnAppleAuthPackage()[@"version"] ?: @"";
+	if (!AnnWriteAppleAuthManifest()) {
+		[self showAlertTitle:NSLocalizedString(@"安装失败", nil)
+		             message:NSLocalizedString(@"无法保存已校验的文件。请检查设备的可用空间。", nil)];
+		return;
+	}
 	_activity = NSLocalizedString(@"正在安装兼容包…", nil);
 	[self updateChrome];
 	[self.tableView reloadData];
@@ -859,7 +868,7 @@ enum {
 				cell.userInteractionEnabled = NO;
 			} else if (manifest == nil) {
 				cfg.text = [self installTitleForManifest:nil];
-				cfg.secondaryText = NSLocalizedString(@"清单未配置", nil);
+				cfg.secondaryText = NSLocalizedString(@"无法获取最新兼容包信息", nil);
 				cfg.textProperties.color = UIColor.tertiaryLabelColor;
 				cell.userInteractionEnabled = NO;
 			} else if (![self rootlessReady]) {

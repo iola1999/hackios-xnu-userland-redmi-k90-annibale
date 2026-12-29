@@ -803,8 +803,9 @@
 "下载并安装兼容包" = "Download & Install Package";
 "更新兼容包" = "Update Package";
 "重新安装兼容包" = "Reinstall Package";
-"清单未配置" = "Manifest Not Configured";
-"应用内置的安装清单缺失或无效，请更新控制应用。" = "The built-in installation manifest is missing or invalid. Update the control app.";
+"无法获取最新兼容包" = "Cannot Fetch Latest Package";
+"无法获取最新兼容包信息。请检查网络后刷新重试。" = "Cannot fetch the latest package information. Check the network and refresh.";
+"无法获取最新兼容包信息" = "Latest package information unavailable";
 "请先开启无根环境。" = "Enable the rootless environment first.";
 "请先在「无根环境与插件管理」中开启无根环境后重试。" = "Enable Rootless in Rootless & Tweaks first, then try again.";
 "版本 %@ · %.1f MB" = "Version %@ · %.1f MB";

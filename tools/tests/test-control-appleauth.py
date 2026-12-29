@@ -36,6 +36,9 @@ PRELUDE = r'''
 enum Scenario { good, badHash, overrun, interrupted, rejected, badRedirect };
 static enum Scenario scenario;
 static int requests;
+static NSData *manifestPayload;
+static NSString *const LatestManifestURL = @"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/latest/download/appleauth.json";
+void AnnAppleAuthRefreshLatest(void (^completion)(BOOL ok));
 
 static NSString *FixtureURL(void)
 {
@@ -56,6 +59,15 @@ HARNESS = r'''
     NSString *url = request.URL.absoluteString;
     assert([request.HTTPMethod isEqual:@"GET"] && !request.HTTPBody);
     assert(![request valueForHTTPHeaderField:@"Authorization"] && ![request valueForHTTPHeaderField:@"Cookie"]);
+    if ([url isEqual:LatestManifestURL]) {
+        NSInteger status = manifestPayload.length > 0 ? 200 : 404;
+        NSHTTPURLResponse *res = [[NSHTTPURLResponse alloc] initWithURL:request.URL statusCode:status
+            HTTPVersion:@"HTTP/1.1" headerFields:@{}];
+        [self.client URLProtocol:self didReceiveResponse:res cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        if (manifestPayload.length > 0) [self.client URLProtocol:self didLoadData:manifestPayload];
+        [self.client URLProtocolDidFinishLoading:self];
+        return;
+    }
     requests++;
     if ([url isEqual:FixtureURL()]) {
         NSString *next = scenario == badRedirect ? @"https://other.invalid/file" : @"https://release-assets.githubusercontent.com/example";
@@ -83,9 +95,14 @@ HARNESS = r'''
 
 static void writeManifest(NSData *data)
 {
-    NSString *path = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"appleauth.json"];
-    if (data == nil) [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    else assert([data writeToFile:path atomically:YES]);
+    manifestPayload = [data copy];
+    __block BOOL done = NO;
+    AnnAppleAuthRefreshLatest(^(__unused BOOL ok) { done = YES; });
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (!done && limit.timeIntervalSinceNow > 0) {
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    assert(done);
 }
 
 static void writeManifestDictionary(NSDictionary *dict)
@@ -136,6 +153,7 @@ int main(void)
         NSData *baseline = [NSData dataWithContentsOfFile:path];
         assert(baseline != nil);
         NSDictionary *valid = [NSJSONSerialization JSONObjectWithData:baseline options:0 error:nil];
+        writeManifest(baseline);
         NSDictionary *pkg = AnnAppleAuthPackage();
         assert(pkg != nil && [pkg[@"version"] isEqual:@"0.7.0-k90.3"]);
         assert([pkg[@"name"] isEqual:@"appleauth.deb"]);

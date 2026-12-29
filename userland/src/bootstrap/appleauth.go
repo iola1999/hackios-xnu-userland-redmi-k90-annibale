@@ -31,12 +31,14 @@ const (
 	appleAuthPackage      = "com.annibale.appleauth"
 	appleAuthArchitecture = "iphoneos-arm64"
 	appleAuthStageName    = "appleauth.deb"
+	appleAuthManifestName = "appleauth.json"
 	appleAuthStateDir     = "var/db/annibale-appleauth"
 	appleAuthStageDir     = appleAuthStateDir + "/.stage"
 	appleAuthFiles        = appleAuthStateDir + "/files.list"
 	appleAuthVersion      = appleAuthStateDir + "/version"
 	appleAuthRecord       = appleAuthStateDir + "/record"
 	appleAuthReleaseBase  = "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v"
+	appleAuthManifestMax  = 64 * 1024
 )
 
 type appleAuthAsset struct {
@@ -141,6 +143,52 @@ func verifyAppleAuthInput(inbox string, owner uint32, asset appleAuthAsset) ([]b
 	sum := sha256.Sum256(b)
 	if err != nil || hex.EncodeToString(sum[:]) != asset.SHA256 {
 		return nil, errors.New("download: Apple Auth checksum mismatch")
+	}
+	return b, nil
+}
+
+// readAppleAuthStageManifest reads the signed/latest manifest written by K90
+// Control into the same mobile-owned staging directory as the deb. The file
+// checks mirror verifyAppleAuthInput; a missing file lets older Control builds
+// continue to use the embedded manifest.
+func readAppleAuthStageManifest(inbox string, owner uint32) ([]byte, error) {
+	dir, err := os.Lstat(inbox)
+	if err != nil {
+		return nil, err
+	}
+	if !dir.IsDir() || dir.Mode().Perm() != 0700 || dir.Sys().(*syscall.Stat_t).Uid != owner {
+		return nil, errors.New("download: untrusted Apple Auth staging")
+	}
+	root, err := os.OpenRoot(inbox)
+	if err != nil {
+		return nil, errors.New("download: untrusted Apple Auth staging")
+	}
+	defer root.Close()
+	entry, err := root.Lstat(appleAuthManifestName)
+	if err != nil {
+		return nil, err
+	}
+	if !entry.Mode().IsRegular() || entry.Size() <= 0 || entry.Size() > appleAuthManifestMax {
+		return nil, errors.New("download: invalid Apple Auth manifest file")
+	}
+	f, err := root.OpenFile(appleAuthManifestName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.New("download: invalid Apple Auth manifest file")
+	}
+	st, err := f.Stat()
+	if err != nil || !os.SameFile(entry, st) || !st.Mode().IsRegular() ||
+		st.Size() <= 0 || st.Size() > appleAuthManifestMax ||
+		int(st.Sys().(*syscall.Stat_t).Uid) != int(owner) || st.Sys().(*syscall.Stat_t).Nlink != 1 ||
+		(st.Mode().Perm() != 0400 && st.Mode().Perm() != 0600) ||
+		st.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		f.Close()
+		return nil, errors.New("download: invalid Apple Auth manifest file")
+	}
+	b := make([]byte, st.Size())
+	_, err = io.ReadFull(f, b)
+	f.Close()
+	if err != nil {
+		return nil, errors.New("download: invalid Apple Auth manifest file")
 	}
 	return b, nil
 }
@@ -600,9 +648,21 @@ func removeAppleAuthPayload(root *os.Root) error {
 }
 
 func (in installation) appleAuthInstall() (string, error) {
-	asset, err := parseAppleAuthManifest(in.appleAuthSource())
-	if err != nil {
-		return "", err
+	var asset appleAuthAsset
+	var err error
+	manifest, merr := readAppleAuthStageManifest(in.inbox, in.inboxUID)
+	if merr == nil {
+		asset, err = parseAppleAuthManifest(manifest)
+		if err != nil {
+			return "", errors.New("invalid Apple Auth manifest")
+		}
+	} else if errors.Is(merr, fs.ErrNotExist) {
+		asset, err = parseAppleAuthManifest(in.appleAuthSource())
+		if err != nil {
+			return "", err
+		}
+	} else {
+		return "", errors.New("untrusted Apple Auth manifest")
 	}
 	deb, err := verifyAppleAuthInput(in.inbox, in.inboxUID, asset)
 	if err != nil {

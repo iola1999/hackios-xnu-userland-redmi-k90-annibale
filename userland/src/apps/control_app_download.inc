@@ -2,6 +2,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -67,14 +68,21 @@ static NSDictionary *AnnIrisinPackage(BOOL rootless)
 }
 
 /*
- * Fixed Apple Account compatibility package manifest. Missing or invalid
- * manifests must never trigger a download; the UI shows them as unconfigured.
+ * K90 Control resolves the current iAuth release manifest at runtime. The
+ * latest manifest is the "appleauth.json" asset of the latest GitHub release;
+ * only manifests whose download URL stays inside that release's fixed
+ * repository path are accepted.
  */
-NSDictionary *AnnAppleAuthPackage(void)
+static pthread_mutex_t g_ann_aa_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary *g_ann_aa_item;
+static NSData *g_ann_aa_data;
+static int AnnOpenStage(BOOL create);
+static BOOL AnnRemoveStageFile(int dir, const char *name);
+static NSString *const AnnAppleAuthLatestURL =
+    @"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/latest/download/appleauth.json";
+
+static NSDictionary *AnnAppleAuthValidateManifest(id value)
 {
-	NSURL *url = [[NSBundle mainBundle] URLForResource:@"appleauth" withExtension:@"json"];
-	NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
-	id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
 	if (![value isKindOfClass:NSDictionary.class]) return nil;
 	NSString *version = value[@"version"];
 	NSString *name = value[@"name"];
@@ -100,6 +108,89 @@ NSDictionary *AnnAppleAuthPackage(void)
 	if (![hash isKindOfClass:NSString.class] || hash.length != CC_SHA256_DIGEST_LENGTH * 2 ||
 	    [hash rangeOfString:@"^[0-9a-f]{64}$" options:NSRegularExpressionSearch].length != 64) return nil;
 	return @{@"version": version, @"name": @"appleauth.deb", @"url": urlString, @"size": size, @"sha256": hash};
+}
+
+NSDictionary *AnnAppleAuthPackage(void)
+{
+	pthread_mutex_lock(&g_ann_aa_mu);
+	NSDictionary *item = [g_ann_aa_item copy];
+	pthread_mutex_unlock(&g_ann_aa_mu);
+	return item;
+}
+
+static NSData *AnnAppleAuthManifestData(void)
+{
+	pthread_mutex_lock(&g_ann_aa_mu);
+	NSData *data = [g_ann_aa_data copy];
+	pthread_mutex_unlock(&g_ann_aa_mu);
+	return data;
+}
+
+void AnnAppleAuthRefreshLatest(void (^completion)(BOOL ok))
+{
+	NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+	cfg.HTTPCookieStorage = nil;
+	cfg.HTTPShouldSetCookies = NO;
+	cfg.URLCredentialStorage = nil;
+	cfg.URLCache = nil;
+	cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+	cfg.timeoutIntervalForRequest = 15;
+	cfg.timeoutIntervalForResource = 20;
+	NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+	NSURL *url = [NSURL URLWithString:AnnAppleAuthLatestURL];
+	[[session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+		BOOL ok = NO;
+		NSString *host = response.URL.host.lowercaseString;
+		BOOL hostOK = [host isEqualToString:@"github.com"] || [host hasSuffix:@".githubusercontent.com"];
+		NSInteger code = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+		if (error == nil && code == 200 && hostOK && data.length > 0 && data.length <= 64 * 1024) {
+			id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+			NSDictionary *item = AnnAppleAuthValidateManifest(json);
+			if (item != nil) {
+				pthread_mutex_lock(&g_ann_aa_mu);
+				g_ann_aa_item = [item copy];
+				g_ann_aa_data = [data copy];
+				pthread_mutex_unlock(&g_ann_aa_mu);
+				ok = YES;
+			}
+		}
+		if (!ok) {
+			pthread_mutex_lock(&g_ann_aa_mu);
+			g_ann_aa_item = nil;
+			g_ann_aa_data = nil;
+			pthread_mutex_unlock(&g_ann_aa_mu);
+		}
+		[session finishTasksAndInvalidate];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (completion != nil) completion(ok);
+		});
+	}] resume];
+}
+
+BOOL AnnWriteAppleAuthManifest(void)
+{
+	NSData *data = AnnAppleAuthManifestData();
+	if (data.length == 0) return NO;
+	int dir = AnnOpenStage(NO);
+	if (dir < 0) return NO;
+	BOOL ok = AnnRemoveStageFile(dir, "appleauth.json");
+	if (!ok) { close(dir); return NO; }
+	int fd = openat(dir, "appleauth.json", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) { close(dir); return NO; }
+	const uint8_t *p = data.bytes;
+	size_t left = data.length;
+	while (left > 0) {
+		ssize_t n = write(fd, p, left);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) break;
+		p += n;
+		left -= (size_t)n;
+	}
+	ok = left == 0 && fsync(fd) == 0;
+	close(fd);
+	if (!ok) unlinkat(dir, "appleauth.json", 0);
+	close(dir);
+	return ok;
 }
 
 static int AnnOpenStage(BOOL create)
@@ -141,6 +232,7 @@ static BOOL AnnClearDownloads(void)
 		if (name && !AnnRemoveStageFile(dir, name.fileSystemRepresentation)) ok = NO;
 	}
 	if (!AnnRemoveStageFile(dir, "appleauth.deb")) ok = NO;
+	if (!AnnRemoveStageFile(dir, "appleauth.json")) ok = NO;
 	close(dir);
 	return ok;
 }
@@ -150,6 +242,7 @@ BOOL AnnRemoveAppleAuthDownload(void)
 	int dir = AnnOpenStage(NO);
 	if (dir < 0) return errno == ENOENT;
 	BOOL ok = AnnRemoveStageFile(dir, "appleauth.deb");
+	if (!AnnRemoveStageFile(dir, "appleauth.json")) ok = NO;
 	close(dir);
 	return ok;
 }
