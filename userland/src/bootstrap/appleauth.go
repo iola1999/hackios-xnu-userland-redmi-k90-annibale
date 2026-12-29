@@ -147,7 +147,7 @@ func verifyAppleAuthInput(inbox string, owner uint32, asset appleAuthAsset) ([]b
 	return b, nil
 }
 
-// readAppleAuthStageManifest reads the signed/latest manifest written by K90
+// readAppleAuthStageManifest reads the latest-release manifest written by K90
 // Control into the same mobile-owned staging directory as the deb. The file
 // checks mirror verifyAppleAuthInput; a missing file lets older Control builds
 // continue to use the embedded manifest.
