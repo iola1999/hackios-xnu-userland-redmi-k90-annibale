@@ -1036,6 +1036,8 @@ cli_print_usage(void)
 	fprintf(stderr,
 	    "usage: annibale-settingsd [--daemon | apply-boot | dump | status | bootargs | "
 	    "export-diag [path] | sync-app [--force] | get <key> | set <key> <val> | "
+	    "set-serial <serial> | clear-serial | get-serial | get-serials | "
+	    "set-serial-item <key> <value> | clear-serial-item <key> | clear-serials | "
 	    "reset-group <group> | reset-all]\n");
 	return 2;
 }
@@ -1132,6 +1134,47 @@ main(int argc, char **argv)
 		char req[256];
 		snprintf(req, sizeof(req), "SET %s %s", argv[2], argv[3]);
 		ann_settingsd_handle_request(&ctx, req, resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "set-serial") == 0 && argc == 3) {
+		char req[128];
+		snprintf(req, sizeof(req), "SET_SERIAL %s", argv[2]);
+		ann_settingsd_handle_request(&ctx, req, resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "clear-serial") == 0 && argc == 2) {
+		ann_settingsd_handle_request(&ctx, "CLEAR_SERIAL", resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "get-serial") == 0 && argc == 2) {
+		ann_settingsd_handle_request(&ctx, "GET_DEVICE_INFO", resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "get-serials") == 0 && argc == 2) {
+		ann_settingsd_handle_request(&ctx, "GET_SERIAL_OVERRIDES", resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "set-serial-item") == 0 && argc == 4) {
+		char req[256];
+		snprintf(req, sizeof(req), "SET_SERIAL_OVERRIDE %s %s", argv[2], argv[3]);
+		ann_settingsd_handle_request(&ctx, req, resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "clear-serial-item") == 0 && argc == 3) {
+		char req[128];
+		snprintf(req, sizeof(req), "CLEAR_SERIAL_OVERRIDE %s", argv[2]);
+		ann_settingsd_handle_request(&ctx, req, resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "clear-serials") == 0 && argc == 2) {
+		ann_settingsd_handle_request(&ctx, "CLEAR_ALL_SERIAL_OVERRIDES", resp, sizeof(resp));
 		fputs(resp, stdout);
 		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
 	}

@@ -135,6 +135,8 @@ INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard Me
 /annibale/lib/libannibale-fairplay.dylib fairplayd.H2"
 
 INJECT="$INJECT
+/annibale/lib/libannibale-mad.dylib mobileactivationd
+/annibale/lib/libannibale-hwinfo.dylib mobile_diagnostics_relay lockdownd
 /annibale/lib/libannibale-bb.dylib CommCenter"
 
 mkdir -p obj obj/.deps
@@ -383,7 +385,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
-		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
+		libannibale-fairplay.dylib libannibale-mad.dylib libannibale-hwinfo.dylib libannibale-app.dylib libannibale-tweaks.dylib \
 		libannibalemetal.dylib libannibale-bb.dylib libBKDM1.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done

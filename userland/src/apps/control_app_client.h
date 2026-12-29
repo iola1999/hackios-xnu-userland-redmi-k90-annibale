@@ -95,6 +95,7 @@ typedef NS_ENUM(NSInteger, AnnibaleJBDirectory) {
 @property (nonatomic, copy) NSString *kernelVersion;
 @property (nonatomic, copy) NSString *serialMasked;
 @property (nonatomic, copy) NSString *serialRaw;
+@property (nonatomic, copy) NSString *serialCustom;
 @end
 
 @interface AnnibaleCrashEntry : NSObject
@@ -115,6 +116,7 @@ typedef NS_ENUM(NSInteger, AnnibaleJBDirectory) {
 typedef void (^AnnibaleActionCompletion)(BOOL ok, BOOL appliedNow, BOOL needsReboot, NSString * _Nullable message);
 typedef void (^AnnibaleDiagCompletion)(AnnibaleDiagExportResult *result);
 typedef void (^AnnibaleDeviceInfoCompletion)(AnnibaleDeviceInfo * _Nullable info, NSString * _Nullable errorMessage);
+typedef void (^AnnibaleSerialOverridesCompletion)(NSDictionary<NSString *, NSString *> * _Nullable overrides, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleCrashListCompletion)(NSArray<AnnibaleCrashEntry *> *entries, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleCrashReadCompletion)(BOOL ok, uint32_t redactedCount, NSString * _Nullable content, NSString * _Nullable errorMessage);
 typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> *entries, NSString * _Nullable errorMessage);
@@ -169,6 +171,10 @@ typedef void (^AnnibaleJBDaemonListCompletion)(NSArray<AnnibaleJBDaemonEntry *> 
               completion:(nullable AnnibaleActionCompletion)completion;
 - (void)respringWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)fetchDeviceInfoWithCompletion:(nullable AnnibaleDeviceInfoCompletion)completion;
+- (void)fetchSerialOverridesWithCompletion:(nullable AnnibaleSerialOverridesCompletion)completion;
+- (void)setSerialOverrideKey:(NSString *)key value:(NSString *)value completion:(nullable AnnibaleActionCompletion)completion;
+- (void)clearSerialOverrideKey:(NSString *)key completion:(nullable AnnibaleActionCompletion)completion;
+- (void)clearAllSerialOverridesWithCompletion:(nullable AnnibaleActionCompletion)completion;
 - (void)fetchCrashListWithCompletion:(nullable AnnibaleCrashListCompletion)completion;
 - (void)fetchCrashPreviewForSource:(NSString *)source
                               name:(NSString *)name

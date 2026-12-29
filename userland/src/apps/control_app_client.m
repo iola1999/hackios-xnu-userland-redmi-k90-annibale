@@ -144,6 +144,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		_kernelVersion = @"";
 		_serialMasked = @"--";
 		_serialRaw = @"";
+		_serialCustom = @"";
 	}
 	return self;
 }
@@ -1064,6 +1065,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 				else if ([k isEqualToString:@"kernel"]) info.kernelVersion = v;
 				else if ([k isEqualToString:@"serial_masked"]) info.serialMasked = v;
 				else if ([k isEqualToString:@"serial_raw"]) info.serialRaw = v;
+				else if ([k isEqualToString:@"serial_custom"]) info.serialCustom = v;
 			}
 			err = nil;
 		} else {
@@ -1076,6 +1078,79 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(info, err);
+			});
+		}
+	});
+}
+
+- (void)fetchSerialOverridesWithCompletion:(AnnibaleSerialOverridesCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
+		NSString *resp = [self sendCommandLocked:@"GET_SERIAL_OVERRIDES" errorOut:&err];
+		if (resp != nil && [resp hasPrefix:@"OK\n"]) {
+			for (NSString *line in [resp componentsSeparatedByString:@"\n"]) {
+				if (![line hasPrefix:@"OVERRIDE "]) continue;
+				NSString *kv = [line substringFromIndex:9];
+				NSRange eq = [kv rangeOfString:@"="];
+				if (eq.location == NSNotFound) continue;
+				map[[kv substringToIndex:eq.location]] = [kv substringFromIndex:eq.location + 1];
+			}
+			err = nil;
+		} else if (err == nil) {
+			err = NSLocalizedString(@"读取自定义序列号失败", nil);
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(err == nil ? map : nil, err);
+			});
+		}
+	});
+}
+
+- (void)setSerialOverrideKey:(NSString *)key value:(NSString *)value completion:(AnnibaleActionCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *cmd = [NSString stringWithFormat:@"SET_SERIAL_OVERRIDE %@ %@", key ?: @"", value ?: @""];
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		NSString *msg = ok ? nil : (err ?: NSLocalizedString(@"无法写入自定义序列号", nil));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, NO, ok, msg);
+			});
+		}
+	});
+}
+
+- (void)clearSerialOverrideKey:(NSString *)key completion:(AnnibaleActionCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *cmd = [NSString stringWithFormat:@"CLEAR_SERIAL_OVERRIDE %@", key ?: @""];
+		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		NSString *msg = ok ? nil : (err ?: NSLocalizedString(@"无法恢复默认序列号", nil));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, NO, ok, msg);
+			});
+		}
+	});
+}
+
+- (void)clearAllSerialOverridesWithCompletion:(AnnibaleActionCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"CLEAR_ALL_SERIAL_OVERRIDES" errorOut:&err];
+		BOOL ok = (resp != nil && [resp hasPrefix:@"OK "]);
+		NSString *msg = ok ? nil : (err ?: NSLocalizedString(@"无法恢复默认序列号", nil));
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(ok, NO, ok, msg);
 			});
 		}
 	});

@@ -473,6 +473,9 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 }
 @end
 
+@interface AnnibaleSerialNumbersViewController : UITableViewController
+@end
+
 #pragma mark - Device Info, Safe Mode Reboot & About View Controller
 
 @implementation AnnibaleDeviceInfoViewController {
@@ -612,7 +615,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 - (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
 	switch (section) {
-	case 0: return NSLocalizedString(@"设备标识与系统版本（只读）", nil);
+	case 0: return NSLocalizedString(@"设备标识与系统版本", nil);
 	case 1: return NSLocalizedString(@"单次安全模式启动", nil);
 	case 3: return NSLocalizedString(@"网络与更新", nil);
 	case 4: return NSLocalizedString(@"显示检查", nil);
@@ -623,7 +626,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 - (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	if (section == 0) {
-		return NSLocalizedString(@"轻点序列号可显示或隐藏完整内容。", nil);
+		return NSLocalizedString(@"轻点序列号可显示或隐藏完整内容；自定义序列号重启后生效，重置默认后恢复自动计算。", nil);
 	}
 	if (section == 2) {
 		return NSLocalizedString(@"首次启用时从 GitHub 下载 Irisin。已有的 Sileo 环境会保留。", nil);
@@ -637,7 +640,7 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 - (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
 	switch (section) {
-	case 0: return 5;
+	case 0: return 6;
 	case 1: return 1;
 	case 3: return 2 + (NSInteger)_networkStatus.count;
 	case 4: return 1;
@@ -706,14 +709,20 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 			cfg.image = [UIImage systemImageNamed:(_serialRevealed ? @"eye.slash" : @"eye")];
 			cfg.imageProperties.tintColor = UIColor.systemBlueColor;
 		} else if (indexPath.row == 1) {
+			cfg.text = NSLocalizedString(@"自定义序列号", nil);
+			cfg.secondaryText = NSLocalizedString(@"管理", nil);
+			cfg.image = [UIImage systemImageNamed:@"pencil"];
+			cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		} else if (indexPath.row == 2) {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
 			cfg.text = NSLocalizedString(@"硬件型号", nil);
 			cfg.secondaryText = _info.model.length > 0 ? _info.model : @"--";
-		} else if (indexPath.row == 2) {
+		} else if (indexPath.row == 3) {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
 			cfg.text = NSLocalizedString(@"系统版本", nil);
 			cfg.secondaryText = _info.osVersion.length > 0 ? _info.osVersion : @"--";
-		} else if (indexPath.row == 3) {
+		} else if (indexPath.row == 4) {
 			cell.selectionStyle = UITableViewCellSelectionStyleNone;
 			cfg.text = NSLocalizedString(@"控制应用版本", nil);
 			NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"--";
@@ -761,6 +770,8 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 	if (indexPath.section == 0 && indexPath.row == 0) {
 		_serialRevealed = !_serialRevealed;
 		[self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+	} else if (indexPath.section == 0 && indexPath.row == 1) {
+		[self.navigationController pushViewController:[[AnnibaleSerialNumbersViewController alloc] init] animated:YES];
 	} else if (indexPath.section == 1) {
 		[self promptSafeModeReboot];
 	} else if (indexPath.section == 2 && indexPath.row == 1) {
@@ -782,6 +793,235 @@ static void AnnCheckHEAD(NSURLSession *session, NSURL *url, BOOL release, void (
 		UIViewController *check = [[AnnibalePanelCheckController alloc] init];
 		check.modalPresentationStyle = UIModalPresentationFullScreen;
 		[self presentViewController:check animated:NO completion:nil];
+	}
+}
+
+@end
+
+#pragma mark - Serial Number Customization
+
+static NSArray<NSDictionary<NSString *, NSString *> *> *
+AnnSerialFieldList(void)
+{
+	static NSArray<NSDictionary<NSString *, NSString *> *> *fields;
+	static dispatch_once_t onceToken;
+
+	dispatch_once(&onceToken, ^{
+		NSString *note10 = NSLocalizedString(@"输入 10 位大写字母或数字，重启后生效。", nil);
+		NSString *noteMlb = NSLocalizedString(@"输入 17–18 位大写字母或数字，重启后生效。", nil);
+		NSString *notePart = NSLocalizedString(@"输入 8–24 位大写字母或数字，重启后生效。", nil);
+		NSString *err10 = NSLocalizedString(@"序列号需为 10 位大写字母或数字。", nil);
+		NSString *errMlb = NSLocalizedString(@"序列号需为 17–18 位大写字母或数字。", nil);
+		NSString *errPart = NSLocalizedString(@"序列号需为 8–24 位大写字母或数字。", nil);
+		fields = @[
+			@{ @"key": @"device_serial", @"title": NSLocalizedString(@"整机序列号", nil), @"note": note10, @"error": err10 },
+			@{ @"key": @"mlb_serial", @"title": NSLocalizedString(@"主板序列号", nil), @"note": noteMlb, @"error": errMlb },
+			@{ @"key": @"battery", @"title": NSLocalizedString(@"电池序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"front_camera", @"title": NSLocalizedString(@"前摄像头序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"back_camera", @"title": NSLocalizedString(@"后摄像头序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"display", @"title": NSLocalizedString(@"显示屏序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"ir_camera", @"title": NSLocalizedString(@"红外摄像头序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"dot_projector", @"title": NSLocalizedString(@"点阵投影器序列号", nil), @"note": notePart, @"error": errPart },
+			@{ @"key": @"tritium", @"title": NSLocalizedString(@"快门序列号", nil), @"note": notePart, @"error": errPart },
+		];
+	});
+	return fields;
+}
+
+@implementation AnnibaleSerialNumbersViewController {
+	NSDictionary<NSString *, NSString *> *_overrides;
+	NSArray<NSDictionary<NSString *, NSString *> *> *_fields;
+}
+
+- (instancetype)init
+{
+	return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad
+{
+	[super viewDidLoad];
+	self.title = NSLocalizedString(@"序列号自定义", nil);
+	_fields = AnnSerialFieldList();
+	_overrides = @{};
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+	[super viewWillAppear:animated];
+	[self reloadOverrides];
+}
+
+- (void)reloadOverrides
+{
+	__weak typeof(self) weakSelf = self;
+	[[AnnibaleSettingsClient sharedClient] fetchSerialOverridesWithCompletion:^(NSDictionary<NSString *, NSString *> *overrides,
+	    __unused NSString *err) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		if (overrides != nil) owner->_overrides = [overrides copy];
+		[owner.tableView reloadData];
+	}];
+}
+
+- (void)showMessage:(NSString *)title message:(NSString *)message
+{
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message
+	    preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil) style:UIAlertActionStyleDefault handler:nil]];
+	[self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptField:(NSDictionary<NSString *, NSString *> *)field
+{
+	NSString *key = field[@"key"];
+	NSString *title = field[@"title"];
+	NSString *note = field[@"note"];
+	NSString *error = field[@"error"];
+	NSString *current = _overrides[key] ?: @"";
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:note
+	    preferredStyle:UIAlertControllerStyleAlert];
+	[ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+		tf.text = current;
+		tf.placeholder = NSLocalizedString(@"默认（自动计算）", nil);
+		tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+		tf.autocorrectionType = UITextAutocorrectionTypeNo;
+		tf.keyboardType = UIKeyboardTypeASCIICapable;
+		tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+	}];
+	__weak typeof(self) weakSelf = self;
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"保存", nil) style:UIAlertActionStyleDefault
+	    handler:^(__unused UIAlertAction *action) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		NSString *raw = ac.textFields.firstObject.text ?: @"";
+		NSString *value = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+		if (!ann_serial_override_key_valid(key.UTF8String) ||
+		    !ann_serial_override_value_valid(key.UTF8String, value.UTF8String)) {
+			[owner showMessage:NSLocalizedString(@"保存失败", nil) message:error];
+			return;
+		}
+		[[AnnibaleSettingsClient sharedClient] setSerialOverrideKey:key value:value
+		    completion:^(BOOL ok, __unused BOOL appliedNow, __unused BOOL needsReboot, NSString *msg) {
+			typeof(self) owner2 = weakSelf;
+			if (!owner2) return;
+			if (ok) {
+				NSMutableDictionary<NSString *, NSString *> *next = [owner2->_overrides mutableCopy];
+				next[key] = value;
+				owner2->_overrides = [next copy];
+				[owner2.tableView reloadData];
+				[owner2 showMessage:NSLocalizedString(@"已保存自定义序列号", nil)
+				    message:NSLocalizedString(@"重启后生效，可随时重置为默认自动计算。", nil)];
+			} else {
+				[owner2 showMessage:NSLocalizedString(@"保存失败", nil)
+				    message:msg ?: NSLocalizedString(@"无法写入自定义序列号", nil)];
+			}
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"重置默认", nil) style:UIAlertActionStyleDestructive
+	    handler:^(__unused UIAlertAction *action) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		[[AnnibaleSettingsClient sharedClient] clearSerialOverrideKey:key
+		    completion:^(BOOL ok, __unused BOOL appliedNow, __unused BOOL needsReboot, NSString *msg) {
+			typeof(self) owner2 = weakSelf;
+			if (!owner2) return;
+			if (ok) {
+				NSMutableDictionary<NSString *, NSString *> *next = [owner2->_overrides mutableCopy];
+				[next removeObjectForKey:key];
+				owner2->_overrides = [next copy];
+				[owner2.tableView reloadData];
+				[owner2 showMessage:NSLocalizedString(@"已恢复默认序列号", nil)
+				    message:NSLocalizedString(@"重启后将恢复为自动计算的序列号。", nil)];
+			} else {
+				[owner2 showMessage:NSLocalizedString(@"重置失败", nil)
+				    message:msg ?: NSLocalizedString(@"无法恢复默认序列号", nil)];
+			}
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)confirmResetAll
+{
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"重置全部序列号", nil)
+	    message:NSLocalizedString(@"将清除整机、主板与组件的全部自定义序列号，重启后恢复自动计算。", nil)
+	    preferredStyle:UIAlertControllerStyleAlert];
+	__weak typeof(self) weakSelf = self;
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"重置全部序列号", nil) style:UIAlertActionStyleDestructive
+	    handler:^(__unused UIAlertAction *action) {
+		typeof(self) owner = weakSelf;
+		if (!owner) return;
+		[[AnnibaleSettingsClient sharedClient] clearAllSerialOverridesWithCompletion:^(BOOL ok, __unused BOOL appliedNow,
+		    __unused BOOL needsReboot, NSString *msg) {
+			typeof(self) owner2 = weakSelf;
+			if (!owner2) return;
+			if (ok) {
+				owner2->_overrides = @{};
+				[owner2.tableView reloadData];
+				[owner2 showMessage:NSLocalizedString(@"已恢复全部默认序列号", nil)
+				    message:NSLocalizedString(@"重启后将恢复为全部默认自动计算的序列号。", nil)];
+			} else {
+				[owner2 showMessage:NSLocalizedString(@"重置失败", nil)
+				    message:msg ?: NSLocalizedString(@"无法恢复默认序列号", nil)];
+			}
+		}];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil) style:UIAlertActionStyleCancel handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
+{
+	return 2;
+}
+
+- (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+	return section == 0 ? (NSInteger)_fields.count : 1;
+}
+
+- (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+	return section == 0 ? NSLocalizedString(@"序列号", nil) : nil;
+}
+
+- (NSString *)tableView:(__unused UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+	return section == 0 ? NSLocalizedString(@"修改后重启生效；默认值由设备自动计算或种子派生。", nil) : nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+	UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
+	if (indexPath.section == 1) {
+		cfg.text = NSLocalizedString(@"重置全部序列号", nil);
+		cfg.textProperties.color = UIColor.systemRedColor;
+		cell.contentConfiguration = cfg;
+		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+		return cell;
+	}
+	NSDictionary<NSString *, NSString *> *field = _fields[(NSUInteger)indexPath.row];
+	NSString *key = field[@"key"];
+	cfg.text = field[@"title"];
+	cfg.secondaryText = _overrides[key].length > 0 ? _overrides[key] : NSLocalizedString(@"默认（自动计算）", nil);
+	cfg.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+	cfg.image = [UIImage systemImageNamed:@"pencil"];
+	cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	cell.contentConfiguration = cfg;
+	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.section == 0) {
+		[self promptField:_fields[(NSUInteger)indexPath.row]];
+	} else {
+		[self confirmResetAll];
 	}
 }
 

@@ -19,6 +19,12 @@ extern "C" {
 #define ANN_SETTINGS_MESCAL_OFF_DEFAULT "/private/var/annibale-settings/mescal.disabled"
 #define ANN_SETTINGS_SOCK_DEFAULT       "/private/var/run/annibale-settingsd.sock"
 #define ANN_SETTINGS_NVRAM_KEY          "annibale-boot-args"
+#define ANN_SERIAL_NVRAM_KEY            "annibale-serial-number"
+#define ANN_MLB_NVRAM_KEY               "annibale-mlb-serial-number"
+#define ANN_SERIAL_OVERRIDE_LEN         10u
+#define ANN_SERIAL_OVERRIDES_PATH_DEFAULT "/private/var/annibale-settings/serial-overrides.conf"
+#define ANN_SERIAL_OVERRIDE_KEY_LEN     24u
+#define ANN_SERIAL_OVERRIDE_VAL_LEN     64u
 #define ANN_SETTINGS_FOD_STYLE_NOTIFY   "com.annibale.fod.style"
 #define ANN_SETTINGS_SCHEMA_VERSION     2
 
@@ -239,6 +245,9 @@ bool ann_bootarg_key_forbidden(const char *key);
 bool ann_bootarg_token_allowed(const char *key, int32_t value);
 int  ann_settings_build_bootargs(const struct ann_settings_state *st, char *buf, size_t cap);
 int  ann_bootargs_sanitize(const char *raw, char *out, size_t cap);
+bool ann_serial_override_valid(const char *serial);
+bool ann_serial_override_key_valid(const char *key);
+bool ann_serial_override_value_valid(const char *key, const char *value);
 
 /* Pure-C Apple XML 1.0 plist serialization & atomic persistence (sparse overrides v2). */
 int  ann_settings_serialize_plist(const struct ann_settings_state *st, char *buf, size_t cap);

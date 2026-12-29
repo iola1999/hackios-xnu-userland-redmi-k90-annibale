@@ -960,3 +960,61 @@ ann_settings_load_plist(const char *path, struct ann_settings_state *st)
 {
 	return ann_settings_load_plist_version(path, st, NULL);
 }
+
+bool
+ann_serial_override_valid(const char *serial)
+{
+	size_t i;
+
+	if (serial == NULL || strlen(serial) != ANN_SERIAL_OVERRIDE_LEN) {
+		return false;
+	}
+	for (i = 0; i < ANN_SERIAL_OVERRIDE_LEN; i++) {
+		unsigned char c = (unsigned char)serial[i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool
+ann_serial_override_key_valid(const char *key)
+{
+	static const char *const keys[] = {
+		"device_serial", "mlb_serial", "battery", "front_camera", "back_camera",
+		"display", "ir_camera", "dot_projector", "tritium",
+	};
+	size_t i;
+
+	if (key == NULL) return false;
+	for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		if (strcmp(key, keys[i]) == 0) return true;
+	}
+	return false;
+}
+
+bool
+ann_serial_override_value_valid(const char *key, const char *value)
+{
+	size_t len, i, min_len, max_len;
+
+	if (!ann_serial_override_key_valid(key) || value == NULL) return false;
+	len = strlen(value);
+	if (strcmp(key, "device_serial") == 0) {
+		return ann_serial_override_valid(value);
+	}
+	if (strcmp(key, "mlb_serial") == 0) {
+		min_len = 17;
+		max_len = 18;
+	} else {
+		min_len = 8;
+		max_len = 24;
+	}
+	if (len < min_len || len > max_len) return false;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)value[i];
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+	}
+	return true;
+}

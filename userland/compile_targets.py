@@ -77,6 +77,20 @@ TARGETS = [
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Metal", "-lobjc", "-lMobileGestalt"],
     },
     {
+        "name": "libannibale-mad.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-mad.dylib",
+        "sources": ["src/inject/inject_mad26.m"],
+        "flags": ["-O2", "-fobjc-arc", "-fblocks", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation", "-lobjc"],
+    },
+    {
+        "name": "libannibale-hwinfo.dylib",
+        "type": "dylib",
+        "install_name": "/annibale/lib/libannibale-hwinfo.dylib",
+        "sources": ["src/inject/inject_hwinfo.c"],
+        "flags": ["-O2", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit", "-lMobileGestalt"],
+    },
+    {
         "name": "libannibale-sbmetal-experiment.dylib",
         "type": "dylib",
         "install_name": "/annibale/lib/libannibale-sbmetal-experiment.dylib",

@@ -100,10 +100,13 @@ struct mock_state {
 
 static int mock_get_bootargs(void *opaque, const char *name, char *buf, size_t cap) {
     (void)opaque;
-    if (strcmp(name, "kern.exec_inject") == 0) {
+    if (strcmp(name, "kern.bootargs") != 0) {
+        if (buf != NULL && cap > 0) {
+            buf[0] = 0;
+        }
         return ENOENT;
     }
-    assert(strcmp(name, "kern.bootargs") == 0 && cap > 0);
+    assert(cap > 0);
     buf[0] = 0;
     return 0;
 }
@@ -185,6 +188,10 @@ static int mock_nvram_set(void *opaque, const char *key, const char *val) {
 static void test_catalog_and_validation(void) {
     size_t n = ann_settings_count();
     assert(n == ANN_SET_COUNT && n == 44);
+    assert(ann_serial_override_valid("A1B2C3D4E5"));
+    assert(!ann_serial_override_valid("a1B2C3D4E5"));
+    assert(!ann_serial_override_valid("A1B2C3D4E"));
+    assert(!ann_serial_override_valid("A1B2C3D4E5 "));
 
     for (size_t i = 0; i < n; i++) {
         const struct ann_setting_desc *d = ann_settings_desc((enum ann_setting_id)i);
@@ -703,6 +710,46 @@ static void test_daemon_socket_rpc(const char *tmpdir, const char *sockdir) {
     assert(strstr(resp, "OK syssleep=1 applied=1 reboot=1 rc=0") != NULL);
     assert(strcmp(mock.last_nvram_key, ANN_SETTINGS_NVRAM_KEY) == 0);
     assert(strcmp(mock.last_nvram_val, "syssleep=1") == 0);
+
+    /* Custom identity serials: device serial/MLB go to NVRAM, component serials to the override file. */
+    rpc_call(ctx.sock_path, "SET_SERIAL A1B2C3D4E5\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK override=device_serial value=A1B2C3D4E5 reboot=1") != NULL);
+    assert(strcmp(mock.last_nvram_key, ANN_SERIAL_NVRAM_KEY) == 0);
+    assert(strcmp(mock.last_nvram_val, "A1B2C3D4E5") == 0);
+    rpc_call(ctx.sock_path, "SET_SERIAL_OVERRIDE mlb_serial MLBTEST01234567890\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK override=mlb_serial value=MLBTEST01234567890 reboot=1") != NULL);
+    assert(strcmp(mock.last_nvram_key, ANN_MLB_NVRAM_KEY) == 0);
+    assert(strcmp(mock.last_nvram_val, "MLBTEST01234567890") == 0);
+    rpc_call(ctx.sock_path, "SET_SERIAL_OVERRIDE battery TESTBATTERY000001\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK override=battery value=TESTBATTERY000001 reboot=0") != NULL);
+    rpc_call(ctx.sock_path, "GET_SERIAL_OVERRIDES\n", resp, sizeof(resp));
+    assert(strstr(resp, "OVERRIDE device_serial=A1B2C3D4E5\n") != NULL);
+    assert(strstr(resp, "OVERRIDE mlb_serial=MLBTEST01234567890\n") != NULL);
+    assert(strstr(resp, "OVERRIDE battery=TESTBATTERY000001\n") != NULL);
+    rpc_call(ctx.sock_path, "GET_DEVICE_INFO\n", resp, sizeof(resp));
+    assert(strstr(resp, "serial_custom=A1B2C3D4E5\n") != NULL);
+    assert(strstr(resp, "mlb_custom=MLBTEST01234567890\n") != NULL);
+    rpc_call(ctx.sock_path, "SET_SERIAL bad\n", resp, sizeof(resp));
+    assert(strncmp(resp, "ERR 22", 6) == 0);
+    rpc_call(ctx.sock_path, "SET_SERIAL_OVERRIDE battery bad\n", resp, sizeof(resp));
+    assert(strncmp(resp, "ERR 22", 6) == 0);
+    rpc_call(ctx.sock_path, "CLEAR_SERIAL_OVERRIDE battery\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK override=battery default=1 reboot=0") != NULL);
+    rpc_call(ctx.sock_path, "CLEAR_SERIAL_OVERRIDE mlb_serial\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK override=mlb_serial default=1 reboot=1") != NULL);
+    assert(strcmp(mock.last_nvram_key, ANN_MLB_NVRAM_KEY) == 0);
+    assert(strcmp(mock.last_nvram_val, "") == 0);
+    rpc_call(ctx.sock_path, "CLEAR_SERIAL\n", resp, sizeof(resp));
+    assert(strstr(resp, "OK serial=default reboot=1") != NULL);
+    assert(strcmp(mock.last_nvram_key, ANN_SERIAL_NVRAM_KEY) == 0);
+    assert(strcmp(mock.last_nvram_val, "") == 0);
+    rpc_call(ctx.sock_path, "GET_DEVICE_INFO\n", resp, sizeof(resp));
+    assert(strstr(resp, "serial_custom=\n") != NULL);
+    assert(strstr(resp, "mlb_custom=\n") != NULL);
+    rpc_call(ctx.sock_path, "GET_SERIAL_OVERRIDES\n", resp, sizeof(resp));
+    assert(strstr(resp, "OVERRIDE ") == NULL);
+    snprintf(mock.last_nvram_key, sizeof(mock.last_nvram_key), "%s", ANN_SETTINGS_NVRAM_KEY);
+    snprintf(mock.last_nvram_val, sizeof(mock.last_nvram_val), "%s", "syssleep=1");
 
     /* Reject forbidden / unknown / out-of-range / oversized requests */
     rpc_call(ctx.sock_path, "SET rd 0\n", resp, sizeof(resp));

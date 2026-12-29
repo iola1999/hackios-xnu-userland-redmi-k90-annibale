@@ -183,6 +183,251 @@ strip_newlines_in_place(char *s)
 	}
 }
 
+#define MAX_SERIAL_OVERRIDES 12
+struct serial_override_item {
+	char key[ANN_SERIAL_OVERRIDE_KEY_LEN];
+	char value[ANN_SERIAL_OVERRIDE_VAL_LEN];
+};
+
+static void
+serial_overrides_path(struct ann_daemon_ctx *ctx, char *path, size_t cap)
+{
+	const char *slash;
+
+	if (path == NULL || cap == 0) return;
+	path[0] = '\0';
+	if (ctx == NULL) return;
+	slash = strrchr(ctx->plist_path, '/');
+	if (slash == NULL) {
+		snprintf(path, cap, "serial-overrides.conf");
+		return;
+	}
+	snprintf(path, cap, "%.*s/serial-overrides.conf", (int)(slash - ctx->plist_path), ctx->plist_path);
+}
+
+static int
+serial_overrides_read(struct ann_daemon_ctx *ctx, struct serial_override_item *items, int max)
+{
+	char path[512], line[160];
+	FILE *f;
+	int count = 0;
+
+	serial_overrides_path(ctx, path, sizeof(path));
+	if (path[0] == '\0' || items == NULL || max <= 0) return 0;
+	f = fopen(path, "r");
+	if (f == NULL) return 0;
+	while (count < max && fgets(line, sizeof(line), f) != NULL) {
+		char *eq = strchr(line, '=');
+		char *nl;
+		size_t klen, vlen;
+
+		if (eq == NULL) continue;
+		*eq = '\0';
+		nl = strchr(eq + 1, '\n');
+		if (nl != NULL) *nl = '\0';
+		nl = strchr(line, '\r');
+		if (nl != NULL) *nl = '\0';
+		nl = strchr(eq + 1, '\r');
+		if (nl != NULL) *nl = '\0';
+		klen = strlen(line);
+		vlen = strlen(eq + 1);
+		if (klen == 0 || klen >= sizeof(items[0].key) ||
+		    vlen == 0 || vlen >= sizeof(items[0].value)) continue;
+		if (!ann_serial_override_key_valid(line) ||
+		    !ann_serial_override_value_valid(line, eq + 1)) continue;
+		memcpy(items[count].key, line, klen + 1);
+		memcpy(items[count].value, eq + 1, vlen + 1);
+		count++;
+	}
+	fclose(f);
+	return count;
+}
+
+static int
+serial_overrides_write(struct ann_daemon_ctx *ctx, const struct serial_override_item *items, int count)
+{
+	char path[512], tmp[560];
+	FILE *f;
+	int i, fd, err = 0;
+
+	serial_overrides_path(ctx, path, sizeof(path));
+	if (path[0] == '\0') return EINVAL;
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0) return errno != 0 ? errno : EIO;
+	if (count == 0) {
+		(void)unlink(tmp);
+		if (unlink(path) != 0 && errno != ENOENT) return errno != 0 ? errno : EIO;
+		return 0;
+	}
+	f = fdopen(fd, "w");
+	if (f == NULL) {
+		err = errno != 0 ? errno : EIO;
+		close(fd);
+		(void)unlink(tmp);
+		return err;
+	}
+	for (i = 0; i < count; i++) {
+		if (fprintf(f, "%s=%s\n", items[i].key, items[i].value) < 0) {
+			err = errno != 0 ? errno : EIO;
+			break;
+		}
+	}
+	if (fflush(f) != 0 && err == 0) err = errno != 0 ? errno : EIO;
+	if (fclose(f) != 0 && err == 0) err = errno != 0 ? errno : EIO;
+	if (err != 0) {
+		(void)unlink(tmp);
+		return err;
+	}
+	if (rename(tmp, path) != 0) {
+		err = errno != 0 ? errno : EIO;
+		(void)unlink(tmp);
+		return err;
+	}
+	return 0;
+}
+
+static const char *
+serial_override_value(const struct serial_override_item *items, int count, const char *key)
+{
+	int i;
+	for (i = 0; i < count; i++) {
+		if (strcmp(items[i].key, key) == 0) return items[i].value;
+	}
+	return NULL;
+}
+
+static const char *
+serial_override_nvram_key(const char *key)
+{
+	if (strcmp(key, "device_serial") == 0) return ANN_SERIAL_NVRAM_KEY;
+	if (strcmp(key, "mlb_serial") == 0) return ANN_MLB_NVRAM_KEY;
+	return NULL;
+}
+
+static bool
+serial_override_set_impl(struct ann_daemon_ctx *ctx, const char *key, const char *value,
+    char *resp, size_t resp_cap)
+{
+	struct serial_override_item items[MAX_SERIAL_OVERRIDES], old_items[MAX_SERIAL_OVERRIDES];
+	char old_value[ANN_SERIAL_OVERRIDE_VAL_LEN] = "";
+	int count, old_count, i, old_found = 0, rc;
+	const char *nvkey;
+
+	if (!ann_serial_override_key_valid(key) || !ann_serial_override_value_valid(key, value)) {
+		snprintf(resp, resp_cap, "ERR %d invalid_serial_override\n", EINVAL);
+		return true;
+	}
+	nvkey = serial_override_nvram_key(key);
+	if (nvkey != NULL && ctx->ops.nvram_set_str == NULL) {
+		snprintf(resp, resp_cap, "ERR %d unsupported\n", ENOTSUP);
+		return true;
+	}
+	count = serial_overrides_read(ctx, items, MAX_SERIAL_OVERRIDES);
+	old_count = count;
+	memcpy(old_items, items, sizeof(items));
+	for (i = 0; i < count; i++) {
+		if (strcmp(items[i].key, key) == 0) {
+			snprintf(old_value, sizeof(old_value), "%s", items[i].value);
+			old_found = 1;
+			snprintf(items[i].value, sizeof(items[i].value), "%s", value);
+			break;
+		}
+	}
+	if (i == count && count < MAX_SERIAL_OVERRIDES) {
+		snprintf(items[count].key, sizeof(items[count].key), "%s", key);
+		snprintf(items[count].value, sizeof(items[count].value), "%s", value);
+		count++;
+	} else if (i == count) {
+		snprintf(resp, resp_cap, "ERR %d too_many\n", EOVERFLOW);
+		return true;
+	}
+	rc = serial_overrides_write(ctx, items, count);
+	if (rc != 0) {
+		snprintf(resp, resp_cap, "ERR %d save_failed\n", rc);
+		return true;
+	}
+	if (nvkey != NULL) {
+		rc = ctx->ops.nvram_set_str(ctx->ops.opaque, nvkey, value);
+		if (rc != 0) {
+			if (old_found) (void)serial_overrides_write(ctx, old_items, old_count);
+			else {
+				struct serial_override_item restored[MAX_SERIAL_OVERRIDES];
+				int n = 0;
+				for (i = 0; i < old_count; i++) {
+					if (strcmp(old_items[i].key, key) != 0) restored[n++] = old_items[i];
+				}
+				(void)serial_overrides_write(ctx, restored, n);
+			}
+			snprintf(resp, resp_cap, "ERR %d nvram_failed\n", rc);
+			return true;
+		}
+	}
+	snprintf(resp, resp_cap, "OK override=%s value=%s reboot=%d\n", key, value, nvkey != NULL ? 1 : 0);
+	return true;
+}
+
+static bool
+serial_override_clear_impl(struct ann_daemon_ctx *ctx, const char *key, bool all,
+    char *resp, size_t resp_cap)
+{
+	struct serial_override_item items[MAX_SERIAL_OVERRIDES];
+	char old_value[ANN_SERIAL_OVERRIDE_VAL_LEN] = "";
+	int count, i, n = 0, rc, old_found = 0;
+	const char *nvkey = all ? NULL : serial_override_nvram_key(key);
+
+	if (!all && !ann_serial_override_key_valid(key)) {
+		snprintf(resp, resp_cap, "ERR %d invalid_serial_override\n", EINVAL);
+		return true;
+	}
+	count = serial_overrides_read(ctx, items, MAX_SERIAL_OVERRIDES);
+	if (!all) {
+		for (i = 0; i < count; i++) {
+			if (strcmp(items[i].key, key) == 0) {
+				snprintf(old_value, sizeof(old_value), "%s", items[i].value);
+				old_found = 1;
+				break;
+			}
+		}
+	}
+	if (all) {
+		const char *nvkeys[] = { ANN_SERIAL_NVRAM_KEY, ANN_MLB_NVRAM_KEY };
+		for (i = 0; i < 2; i++) {
+			if (ctx->ops.nvram_set_str != NULL) {
+				(void)ctx->ops.nvram_set_str(ctx->ops.opaque, nvkeys[i], "");
+			}
+		}
+		snprintf(resp, resp_cap, "OK serial=default reboot=1\n");
+		(void)serial_overrides_write(ctx, NULL, 0);
+		return true;
+	}
+	if (nvkey != NULL) {
+		if (ctx->ops.nvram_set_str == NULL) {
+			snprintf(resp, resp_cap, "ERR %d unsupported\n", ENOTSUP);
+			return true;
+		}
+		rc = ctx->ops.nvram_set_str(ctx->ops.opaque, nvkey, "");
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d nvram_failed\n", rc);
+			return true;
+		}
+	}
+	for (i = 0; i < count; i++) {
+		if (strcmp(items[i].key, key) != 0) items[n++] = items[i];
+	}
+	rc = serial_overrides_write(ctx, items, n);
+	if (rc != 0) {
+		if (nvkey != NULL && old_found) {
+			(void)ctx->ops.nvram_set_str(ctx->ops.opaque, nvkey, old_value);
+		}
+		snprintf(resp, resp_cap, "ERR %d save_failed\n", rc);
+		return true;
+	}
+	if (strcmp(key, "device_serial") == 0) snprintf(resp, resp_cap, "OK serial=default reboot=1\n");
+	else snprintf(resp, resp_cap, "OK override=%s default=1 reboot=%d\n", key, nvkey != NULL ? 1 : 0);
+	return true;
+}
+
 /*
  * Returns true if the request was handled by an extended Post-v0.3.6 command.
  */
@@ -533,12 +778,54 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		return true;
 	}
 
+	if (strcmp(argv[0], "SET_SERIAL") == 0 && argc == 2) {
+		return serial_override_set_impl(ctx, "device_serial", argv[1], resp, resp_cap);
+	}
+
+	if (strcmp(argv[0], "CLEAR_SERIAL") == 0 && argc == 1) {
+		return serial_override_clear_impl(ctx, "device_serial", false, resp, resp_cap);
+	}
+
+	if (strcmp(argv[0], "GET_SERIAL_OVERRIDES") == 0 && argc == 1) {
+		struct serial_override_item items[MAX_SERIAL_OVERRIDES];
+		int count = serial_overrides_read(ctx, items, MAX_SERIAL_OVERRIDES);
+		size_t pos = 0;
+		int n = snprintf(resp, resp_cap, "OK\n");
+		for (int i = 0; i < count && n > 0 && pos + (size_t)n < resp_cap; i++) {
+			pos += (size_t)n;
+			n = snprintf(resp + pos, resp_cap - pos, "OVERRIDE %s=%s\n", items[i].key, items[i].value);
+		}
+		if (n > 0 && pos + (size_t)n < resp_cap) {
+			(void)snprintf(resp + pos + (size_t)n, resp_cap - pos - (size_t)n, "END\n");
+		} else {
+			snprintf(resp, resp_cap, "ERR %d response_overflow\n", EOVERFLOW);
+		}
+		return true;
+	}
+
+	if (strcmp(argv[0], "SET_SERIAL_OVERRIDE") == 0 && argc == 3) {
+		return serial_override_set_impl(ctx, argv[1], argv[2], resp, resp_cap);
+	}
+
+	if (strcmp(argv[0], "CLEAR_SERIAL_OVERRIDE") == 0 && argc == 2) {
+		return serial_override_clear_impl(ctx, argv[1], false, resp, resp_cap);
+	}
+
+	if (strcmp(argv[0], "CLEAR_ALL_SERIAL_OVERRIDES") == 0 && argc == 1) {
+		return serial_override_clear_impl(ctx, "", true, resp, resp_cap);
+	}
+
 	if (strcmp(argv[0], "GET_DEVICE_INFO") == 0 && argc == 1) {
 		char model[128] = "";
 		char osversion[128] = "";
 		char kversion[256] = "";
 		char raw_serial[128] = "";
 		char masked_serial[64] = "";
+		char custom_serial[128] = "";
+		char custom_mlb[128] = "";
+		struct serial_override_item items[MAX_SERIAL_OVERRIDES];
+		const char *v;
+		int item_count;
 		if (ctx->ops.sysctl_get_str != NULL) {
 			(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "hw.model", model, sizeof(model));
 			(void)ctx->ops.sysctl_get_str(ctx->ops.opaque, "kern.osversion", osversion, sizeof(osversion));
@@ -547,10 +834,19 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		if (ctx->ops.read_serial != NULL) {
 			(void)ctx->ops.read_serial(ctx->ops.opaque, raw_serial, sizeof(raw_serial));
 		}
+		item_count = serial_overrides_read(ctx, items, MAX_SERIAL_OVERRIDES);
+		v = serial_override_value(items, item_count, "device_serial");
+		snprintf(custom_serial, sizeof(custom_serial), "%s", v != NULL ? v : "");
+		v = serial_override_value(items, item_count, "mlb_serial");
+		snprintf(custom_mlb, sizeof(custom_mlb), "%s", v != NULL ? v : "");
 		strip_newlines_in_place(model);
 		strip_newlines_in_place(osversion);
 		strip_newlines_in_place(kversion);
 		strip_newlines_in_place(raw_serial);
+		strip_newlines_in_place(custom_serial);
+		if (!ann_serial_override_valid(custom_serial)) {
+			custom_serial[0] = '\0';
+		}
 		ann_device_mask_serial(raw_serial, masked_serial, sizeof(masked_serial));
 		snprintf(resp, resp_cap,
 		    "OK\n"
@@ -559,8 +855,10 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		    "kernel=%s\n"
 		    "serial_masked=%s\n"
 		    "serial_raw=%s\n"
+		    "serial_custom=%s\n"
+		    "mlb_custom=%s\n"
 		    "END\n",
-		    model, osversion, kversion, masked_serial, raw_serial);
+		    model, osversion, kversion, masked_serial, raw_serial, custom_serial, custom_mlb);
 		return true;
 	}
 
