@@ -39,7 +39,7 @@ static int requests;
 
 static NSString *FixtureURL(void)
 {
-    return @"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb";
+    return @"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb";
 }
 
 @interface AuthDownloadProtocol : NSURLProtocol
@@ -137,21 +137,21 @@ int main(void)
         assert(baseline != nil);
         NSDictionary *valid = [NSJSONSerialization JSONObjectWithData:baseline options:0 error:nil];
         NSDictionary *pkg = AnnAppleAuthPackage();
-        assert(pkg != nil && [pkg[@"version"] isEqual:@"0.7.0-k90.2"]);
+        assert(pkg != nil && [pkg[@"version"] isEqual:@"0.7.0-k90.3"]);
         assert([pkg[@"name"] isEqual:@"appleauth.deb"]);
-        assert([pkg[@"url"] isEqual:@"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb"]);
+        assert([pkg[@"url"] isEqual:@"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb"]);
 
         NSArray<NSDictionary<NSString *, id> *> *mutations = @[
             @{@"package": @"com.other"},
             @{@"architecture": @"iphoneos-arm64e"},
-            @{@"name": @"com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64e.deb"},
+            @{@"name": @"com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64e.deb"},
             @{@"version": @"0.7.0 k90"},
             @{@"version": @""},
             @{@"version": @"v0.7.0"},
-            @{@"url": @"http://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb"},
-            @{@"url": @"https://example.invalid/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb"},
-            @{@"url": @"https://github.com/iola1999/other/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb"},
-            @{@"url": @"https://user@github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb"},
+            @{@"url": @"http://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb"},
+            @{@"url": @"https://example.invalid/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb"},
+            @{@"url": @"https://github.com/iola1999/other/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb"},
+            @{@"url": @"https://user@github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb"},
             @{@"size": @0},
             @{@"size": @(300 * 1024 * 1024)},
             @{@"size": @"16384"},
@@ -401,12 +401,12 @@ int main(void)
         assert(state != nil && !state.installed && [state.version isEqual:@""] && message == nil);
 
         done = NO;
-        resetStub(@"OK installed=1 version=0.7.0-k90.2\n", nil);
+        resetStub(@"OK installed=1 version=0.7.0-k90.3\n", nil);
         [AnnibaleAppleAuthClient fetchStateWithCompletion:^(AnnibaleAppleAuthState *s, NSString *e) {
             state = s; message = e; done = YES;
         }];
         waitMain(&done);
-        assert(state.installed && [state.version isEqual:@"0.7.0-k90.2"] && message == nil);
+        assert(state.installed && [state.version isEqual:@"0.7.0-k90.3"] && message == nil);
 
         done = NO;
         resetStub(@"ERR 2 unknown_command\n", nil);
@@ -435,7 +435,7 @@ int main(void)
         /* INSTALL_APPLE_AUTH */
         __block BOOL ok = NO;
         done = NO;
-        resetStub(@"OK version=0.7.0-k90.2\n", nil);
+        resetStub(@"OK version=0.7.0-k90.3\n", nil);
         [AnnibaleAppleAuthClient installWithCompletion:^(BOOL o, __unused BOOL a, __unused BOOL r, NSString *m) {
             assert([NSThread isMainThread] && a == o && !r); ok = o; message = m; done = YES;
         }];
@@ -618,11 +618,11 @@ def test_download() -> None:
         return
     payload = b"Q" * 16384
     manifest = {
-        "version": "0.7.0-k90.2",
+        "version": "0.7.0-k90.3",
         "package": "com.annibale.appleauth",
         "architecture": "iphoneos-arm64",
-        "name": "com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb",
-        "url": "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.2/com.annibale.appleauth_0.7.0-k90.2_iphoneos-arm64.deb",
+        "name": "com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb",
+        "url": "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb",
         "size": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }

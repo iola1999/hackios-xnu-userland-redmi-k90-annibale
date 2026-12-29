@@ -808,7 +808,7 @@ static void test_apple_auth_rpc(const char *tmp) {
 	snprintf(ctx.jb_paths.tweaks_flag, sizeof(ctx.jb_paths.tweaks_flag), "%s/aa/tweaks.enabled", tmp);
 	snprintf(ctx.jbd.allow_file, sizeof(ctx.jbd.allow_file), "%s/aa/jbd.allow", tmp);
 	snprintf(env.mock_store_dir, sizeof(env.mock_store_dir), "%s", ctx.jb_paths.store_dir);
-	snprintf(env.appleauth_version, sizeof(env.appleauth_version), "0.7.0-k90.2\n");
+	snprintf(env.appleauth_version, sizeof(env.appleauth_version), "0.7.0-k90.3\n");
 	ctx.ops.manage_packages = m_packages;
 	ctx.ops.sysctl_get_str = m_get_str;
 	ctx.ops.sysctl_set_str = m_set_str;
@@ -878,19 +878,19 @@ static void test_apple_auth_rpc(const char *tmp) {
 	ctx.package_joinable = false;
 	ssize_t len = read(sockets[0], resp, sizeof(resp) - 1);
 	assert(len > 0); resp[len] = 0;
-	assert(strcmp(resp, "OK version=0.7.0-k90.2\n") == 0);
+	assert(strcmp(resp, "OK version=0.7.0-k90.3\n") == 0);
 	assert(strcmp(env.last_package_action, "install-apple-auth") == 0);
 	assert(!ctx.package_busy);
 	close(sockets[0]); close(sockets[1]);
 	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
-	assert(strcmp(resp, "OK installed=1 version=0.7.0-k90.2\n") == 0);
+	assert(strcmp(resp, "OK installed=1 version=0.7.0-k90.3\n") == 0);
 
 	/* Invalid version file content is treated as not installed. */
 	snprintf(fpath, sizeof(fpath), "%s/var/db/annibale-appleauth/version", ctx.jb_paths.store_dir);
 	write_file(fpath, "bad version\n");
 	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
 	assert(strcmp(resp, "OK installed=0 version=\n") == 0);
-	write_file(fpath, "0.7.0-k90.2\n");
+	write_file(fpath, "0.7.0-k90.3\n");
 
 	/* GET stays synchronous even while a package job is busy. */
 	ctx.package_busy = true;
@@ -899,7 +899,7 @@ static void test_apple_auth_rpc(const char *tmp) {
 	ctx.package_busy = false;
 	close(sockets[0]); close(sockets[1]);
 	ann_settingsd_handle_request(&ctx, "GET_APPLE_AUTH", resp, sizeof(resp));
-	assert(strcmp(resp, "OK installed=1 version=0.7.0-k90.2\n") == 0);
+	assert(strcmp(resp, "OK installed=1 version=0.7.0-k90.3\n") == 0);
 
 	/* Only Control peers may call the three Apple Auth RPCs. */
 	package_peer_test_deny = 1;
