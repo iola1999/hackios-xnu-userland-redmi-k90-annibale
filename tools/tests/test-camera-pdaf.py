@@ -115,6 +115,23 @@ fill_pd_frame(uint8_t *pd_raw, double shift_r_minus_l, double gain_l_div, double
 }
 
 static void
+fill_stripes(uint8_t *pd_raw, unsigned period, bool noisy)
+{
+    uint16_t line[PDAF_PD_WIDTH];
+    uint32_t seed = 1;
+    for (unsigned y = 0; y < PDAF_PD_HEIGHT; y++) {
+        for (unsigned x = 0; x < PDAF_PD_WIDTH; x++) {
+            /* Both sites see the same edge. Quantization noise differs between sites. */
+            int level = (x / 2) % period < period / 2 ? 168 : 864;
+            seed = seed * 1664525u + 1013904223u;
+            int noise = (int)((seed >> 16) % 5u) - 2;
+            line[x] = (uint16_t)(level + (noisy ? noise : 0));
+        }
+        pack_raw10_row(pd_raw + (size_t)y * PDAF_PD_STRIDE, line, PDAF_PD_WIDTH);
+    }
+}
+
+static void
 check_all_shifts(uint32_t width)
 {
     enum { SHIFTS = 2 * PDAF_SEARCH_RANGE + 1 };
@@ -213,6 +230,26 @@ main(void)
     /* Flat / dark scene returns false for CDAF fallback */
     fill_pd_frame(pd_raw, 2.0, 1.0, 1.0, true);
     assert(!pdaf_measure(&cal, &f, pd_raw, win, 300, &res));
+
+    /* Multiple matches can tie even with a high mean cost. A period just outside
+       the search radius leaves exactly one match at zero. */
+    build_valid_eeprom(ee, 0x0289, 256, 256);
+    assert(pdaf_parse_eeprom(&cal, ee, sizeof(ee)));
+    for (unsigned noisy = 0; noisy < 2; noisy++) {
+        for (unsigned period = 4; period <= PDAF_SEARCH_RANGE; period += 2) {
+            fill_stripes(pd_raw, period, noisy);
+            assert(!pdaf_measure(&cal, &f, pd_raw, win, 464, &res));
+            assert(res.confidence < PDAF_CONF_MIN);
+        }
+        fill_stripes(pd_raw, PDAF_SEARCH_RANGE + 2, noisy);
+        assert(pdaf_measure(&cal, &f, pd_raw, win, 464, &res));
+        assert(res.target_dac == 464);
+    }
+
+    /* Adjacent samples can straddle one valid subpixel minimum. */
+    fill_pd_frame(pd_raw, 0.5, 1.0, 1.0, false);
+    assert(pdaf_measure(&cal, &f, pd_raw, win, 464, &res));
+    assert(fabsf(res.disparity - 0.5f) < 0.1f);
 
     /* Missing PD_VALID flag returns false */
     f.pd_flags = 0;

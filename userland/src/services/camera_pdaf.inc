@@ -325,11 +325,20 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f, 
 			best_idx = k;
 		}
 	}
-	double mean_sad = sum_sad / (double)n_shifts;
-	if (mean_sad <= 1e-6) {
+	/* Repeating edges can produce several equally good matches far below
+	 * the mean. Bound confidence by the next local minimum. The immediate
+	 * neighbours belong to the subpixel fit of the winning minimum. */
+	double reference = sum_sad / (double)n_shifts;
+	for (int k = 0; k < n_shifts; k++) {
+		if (abs(k - best_idx) <= 1 || sad[k] >= reference) continue;
+		if (k > 0 && sad[k - 1] < sad[k]) continue;
+		if (k + 1 < n_shifts && sad[k + 1] < sad[k]) continue;
+		reference = sad[k];
+	}
+	if (reference <= 1e-6) {
 		return false;
 	}
-	double ratio = (mean_sad - min_sad) / mean_sad;
+	double ratio = (reference - min_sad) / reference;
 	if (ratio < 0.0) ratio = 0.0;
 	uint32_t conf = (uint32_t)(ratio * 1000.0 + 0.5);
 	if (conf > 1000u) conf = 1000u;

@@ -501,6 +501,7 @@ static void metadata_boundaries(void) {
 }
 
 #include "camera-output-planes.inc"
+#include "camera-focus.inc"
 
 static void pixel_buffer_consumer(CMBaseObjectRef front) {
     CVPixelBufferPoolRef pool = NULL;
@@ -895,6 +896,7 @@ int main(void) {
     assert(CFDictionaryContainsKey(sup, CFSTR("FlashMode")));
     CFRelease(sup);
     stream_of(back_with_profile)->torch = -1;
+    check_focus_lock(back_with_profile);
     stream_finalize(back_with_profile);
     CFRelease(back_with_profile);
 

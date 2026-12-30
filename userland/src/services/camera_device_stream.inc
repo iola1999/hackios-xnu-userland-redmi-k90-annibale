@@ -1,7 +1,4 @@
-/*
- * Stream frame rendering, metadata attachment, contrast autofocus state machine,
- * and /dev/annibale-camera worker thread (included by camera_device.c).
- */
+/* Frame delivery, metadata and capture stream lifecycle for camera_device.c. */
 #include <sys/sysctl.h>
 #include "camera_preview_pool.h"
 
@@ -1007,6 +1004,9 @@ stream_stop(CMBaseObjectRef o)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	s->stills_wanted = 0;
+	s->af_locked = false;
+	s->af_now = false;
+	s->focus_cmdid = 0;
 	s->recording_in_progress = false;
 	annibale_cam_pool_reset(&s->pool_state);
 	pthread_mutex_unlock(&s->lock);

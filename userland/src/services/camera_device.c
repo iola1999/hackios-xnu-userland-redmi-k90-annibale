@@ -466,7 +466,7 @@ struct stream {
 	struct annibale_camera_profile profile;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
-	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	bool            af_locked;      /* Hold the lens between explicit focus requests. */
 	int64_t         focus_cmdid;    /* mailbox: the command id a FocusNow collection carried, until the worker takes it */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
@@ -990,16 +990,14 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			s->af_locked = true;
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
-			s->af_locked = false;
+			CFDictionaryRef command = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? value : NULL;
+			CFTypeRef id = command != NULL ? CFDictionaryGetValue(command, CFSTR("CommandID")) : NULL;
+			int64_t n = 0;
+
+			s->af_locked = key_is(key, "FocusNow") && dict_bool(command, CFSTR("LockAfterFocus"));
 			s->af_now = true;
-			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
-				CFTypeRef id = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("CommandID"));
-				int64_t n = 0;
-				if (id != NULL && CFGetTypeID(id) == CFNumberGetTypeID() &&
-				    CFNumberGetValue(id, kCFNumberSInt64Type, &n)) {
-					s->focus_cmdid = n;
-				}
-			}
+			s->focus_cmdid = id != NULL && CFGetTypeID(id) == CFNumberGetTypeID() &&
+			    CFNumberGetValue(id, kCFNumberSInt64Type, &n) ? n : 0;
 		}
 		pthread_mutex_unlock(&s->lock);
 		return 0;

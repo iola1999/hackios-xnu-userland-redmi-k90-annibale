@@ -53,9 +53,8 @@ colour_temperature(const struct isp *isp)
 }
 
 /*
- * Focus, where the camera has a lens motor (the frames' focus is a position, not ANNIBALE_CAMERA_NO_FOCUS:
- * the wide camera's): by contrast, as there is nothing else to go by -- the sensor's phase-detection
- * pixels are not read. A search goes through CMCapture's search positions (AFSearchPositions, 0 to 255
+ * The rear camera uses phase detection when the match is reliable. Otherwise
+ * a contrast search goes through CMCapture's search positions (AFSearchPositions, 0 to 255
  * over the lens's travel), from the end nearer the lens, and stops early as AFEarlyOutParams say; the
  * lens then goes to the peak of a parabola through the sharpest position and its two neighbours
  * (AFPeakPredictionEnabled). Each position is measured on the first frame taken there: the lens moves
@@ -164,6 +163,13 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 	if (af->at == 0) {
 		af->at = f->focus;              /* (where the kernel put it) */
 	}
+	/* LockAfterFocus allows the requested search to finish. Once parked,
+	 * the lens needs neither contrast measurements nor a new phase match. */
+	if (locked && af->state == AF_WATCH) {
+		af->pdaf_defocus = 0;
+		af->unlike = 0;
+		return;
+	}
 	/* A frame reports the lens position it was taken at: measure the ones taken where it was told. */
 	if (f->focus != af->at && af->lag < 4) {
 		af->lag++;
@@ -189,7 +195,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 	    pdaf_measure(&af->pdaf, f, pd_raw, window, af->at, &pd);
 	switch (af->state) {
 	case AF_WATCH:
-		if (!locked && pd_ok && fabsf(pd.delta_dac) >= PDAF_DEFOCUS_TRIGGER_DAC) {
+		if (pd_ok && fabsf(pd.delta_dac) >= PDAF_DEFOCUS_TRIGGER_DAC) {
 			if (++af->pdaf_defocus >= 5u) {
 				af->pdaf_defocus = 0;
 				af->state = AF_STEADY;
@@ -201,8 +207,8 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
 		} else {
 			af->pdaf_defocus = 0;
 		}
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
-		    level < af->level * 1.4f)) {
+		if (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+		    level < af->level * 1.4f) {
 			af->unlike = 0;
 			return;
 		}
@@ -587,6 +593,7 @@ worker(void *context)
 		}
 		worker_stamp(timing, AE_TRACE_DONE, 0);
 		bool af_now, af_locked;
+		int64_t focus_cmdid;
 		float af_win[4];
 		pthread_mutex_lock(&s->lock);
 		if (af.state != AF_SEARCH && af.state != AF_SETTLE) {
@@ -597,6 +604,8 @@ worker(void *context)
 		af_now = s->af_now;
 		s->af_now = false;
 		af_locked = s->af_locked;
+		focus_cmdid = s->focus_cmdid;
+		s->focus_cmdid = 0;
 		memcpy(af_win, s->af_window, sizeof(af_win));
 		pthread_mutex_unlock(&s->lock);
 		if (af_now) {
@@ -610,17 +619,13 @@ worker(void *context)
 		worker_stamp(timing, FOCUS_DONE, mark[3]);
 		s->frames++;
 
-		int64_t focus_cmdid;
-		pthread_mutex_lock(&s->lock);
-		focus_cmdid = s->focus_cmdid;
-		s->focus_cmdid = 0;             /* (taken: the echo keeps it until its search is done) */
-		pthread_mutex_unlock(&s->lock);
 		bool af_searching = af.state == AF_SEARCH || af.state == AF_SETTLE;
 		int af_status = f->focus == ANNIBALE_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		/* parked and the scene still what it was focused on: the frame is a stable focus result */
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
 		focus_cmdid = focus_cmdid_echo_frame(&cmd_echo, focus_cmdid, af_searching);
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked && af_stable, af_stable,
+		    af.at, focus_cmdid);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer

@@ -38,6 +38,8 @@ struct stream {
     pthread_mutex_t lock;
     pthread_t worker;
     bool worker_started, flash_lit, still_flash_wanted, still_redeye_wanted, recording_in_progress;
+    bool af_locked, af_now;
+    int64_t focus_cmdid;
     struct annibale_cam_pool_state pool_state;
     int torch, state, format_index, stills_wanted;
     struct { unsigned bytes; } profile;
@@ -69,6 +71,8 @@ static int fixture_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(voi
     assert(!capture_open && !live);
     assert(!s->pool_state.drain_frames && !s->pool_state.last_high_fps);
     s->recording_in_progress = true;
+    s->af_locked = s->af_now = true;
+    s->focus_cmdid = 3;
     (void)annibale_cam_pool_limit(&s->pool_state, s->recording_in_progress, 60.0);
     capture_open = s->camera->id;
     live = s;
@@ -110,6 +114,7 @@ int main(void) {
     assert(stream_start(&back) == 0 && capture_open == 1);
     assert(stream_start(&face) == 0 && capture_open == 2 && joined == 1 && !back.worker_started);
     assert(!back.recording_in_progress && !back.pool_state.drain_frames && !back.pool_state.last_high_fps);
+    assert(!back.af_locked && !back.af_now && !back.focus_cmdid);
     stream_finalize(&face);
     assert(all_streams[1] == NULL && !capture_open && joined == 2 && !face.worker_started);
     assert(!face.recording_in_progress && !face.pool_state.drain_frames && !face.pool_state.last_high_fps);
