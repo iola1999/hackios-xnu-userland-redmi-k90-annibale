@@ -355,7 +355,7 @@ codec_set_sources(UInt32 size, const void *data)
 		}
 		say("annibale: audio: codec sources set (%u): %s\n", (unsigned)count, list);
 	}
-	if (host != NULL) {
+	if (changed && host != NULL) {
 		host->PropertiesChanged(host, OBJECT_CODEC, 1, &device_changed);
 		host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &control_changed);
 	}

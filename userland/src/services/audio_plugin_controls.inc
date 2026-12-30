@@ -149,14 +149,12 @@ audio_set_volume_value(bool receiver, UInt32 selector, UInt32 size, const void *
 	    selector == kAudioDevicePropertyVolumeDecibels) ? db_to_scalar(wanted) :
 	    wanted < 0 ? 0 : wanted > 1 ? 1 : wanted;
 	pthread_mutex_lock(&lock);
-	if (receiver) {
-		receiver_volume = wanted;
-	} else {
-		volume = wanted;
-	}
-	volume_to_kernel();
+	Float32 *level = receiver ? &receiver_volume : &volume;
+	bool did_change = *level != wanted;
+	*level = wanted;
+	volume_to_kernel(receiver ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER, did_change);
 	pthread_mutex_unlock(&lock);
-	if (host != NULL) {
+	if (did_change && host != NULL) {
 		AudioObjectPropertyAddress dev_changed[6] = {
 			{ kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 },
 			{ PROP_VIRTUAL_MASTER_VOL, kAudioObjectPropertyScopeOutput, 0 },
@@ -188,14 +186,12 @@ audio_set_mute_value(bool receiver, UInt32 size, const void *data)
 	}
 	muted = *(const UInt32 *)data != 0 ? 1u : 0u;
 	pthread_mutex_lock(&lock);
-	if (receiver) {
-		receiver_muted = muted;
-	} else {
-		speaker_muted = muted;
-	}
-	volume_to_kernel();
+	UInt32 *state = receiver ? &receiver_muted : &speaker_muted;
+	bool did_change = *state != muted;
+	*state = muted;
+	volume_to_kernel(receiver ? ANNIBALE_AUDIO_ROUTE_RECEIVER : ANNIBALE_AUDIO_ROUTE_SPEAKER, did_change);
 	pthread_mutex_unlock(&lock);
-	if (host != NULL) {
+	if (did_change && host != NULL) {
 		host->PropertiesChanged(host, receiver ? OBJECT_RECEIVER_MUTE : OBJECT_SPEAKER_MUTE, 1, &ctrl_changed);
 		host->PropertiesChanged(host, receiver ? OBJECT_RECEIVER : OBJECT_SPEAKER, receiver ? 2 : 1, mute_changed);
 	}

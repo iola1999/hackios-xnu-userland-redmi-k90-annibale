@@ -8,6 +8,7 @@ from pathlib import Path
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,7 @@ HARNESS = r'''
 static uint64_t fake_ticks = 1000000;
 static bool device_available = true;
 static bool route_fails;
+static bool volume_fails;
 static int write_mode, device_writes;
 static unsigned ioctl_vol_calls, ioctl_route_calls;
 static uint32_t last_vol_below, last_vol_muted, last_route;
@@ -50,6 +52,7 @@ static int fake_ioctl(int fd, unsigned long request, ...) {
         const struct annibale_audio_volume *v = va_arg(ap, const struct annibale_audio_volume *);
         va_end(ap);
         ioctl_vol_calls++;
+        if (volume_fails) { errno = EIO; return -1; }
         last_vol_below = v->below;
         last_vol_muted = v->muted;
     }
@@ -420,6 +423,69 @@ int main(int argc, char **argv) {
         assert(output() == 0);
         assert(ioctl_route_calls == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         stop(OBJECT_RECEIVER);
+    } else if (!strcmp(argv[1], "inactive_streams")) {
+        AudioObjectPropertyAddress active = { kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, 0 };
+        UInt32 off = 0, on = 1;
+        start(OBJECT_RECEIVER);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && device_writes == 1);
+        unsigned routes = ioctl_route_calls, levels = ioctl_vol_calls;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(off), &off) == 0);
+        assert(output() == 0 && device_writes == 1 && last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        assert(ioctl_route_calls == routes && ioctl_vol_calls == levels);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(on), &on) == 0);
+        assert(output() == 0 && device_writes == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        assert(ioctl_route_calls == routes + 1 && ioctl_vol_calls == levels + 1);
+        stop(OBJECT_RECEIVER);
+
+        start(OBJECT_CODEC);
+        mic_use_stream = true;
+        mic_stream[0] = 123;
+        mic_stream_len = 1;
+        int16_t samples[4] = { 1, 2, 3, 4 };
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC_INPUT, 1, &active, 0, NULL, sizeof(off), &off) == 0);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_CODEC, OBJECT_CODEC_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 1, NULL, samples, NULL) == 0);
+        assert(!mic_stream_pos && !samples[0] && !samples[1] && !samples[2] && !samples[3]);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC_INPUT, 1, &active, 0, NULL, sizeof(on), &on) == 0);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_CODEC, OBJECT_CODEC_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 1, NULL, samples, NULL) == 0);
+        assert(mic_stream_pos == 1 && samples[0] == 123 && samples[3] == 123);
+        stop(OBJECT_CODEC);
+    } else if (!strcmp(argv[1], "route_controls")) {
+        AudioObjectPropertyAddress mute = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, RECEIVER_ELEMENT };
+        AudioObjectPropertyAddress bcvl = { kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress vol = { kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 0 };
+        AudioObjectPropertyAddress db = { kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, 0 };
+        UInt32 on = 1, other_on = 7, off = 0;
+        Float32 half = 0.5f, minus24 = -24.0f;
+        unsigned levels = ioctl_vol_calls;
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && levels == 1);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &mute, 0, NULL, sizeof(on), &on) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &vol, 0, NULL, sizeof(half), &half) == 0);
+        assert(prop_note_count == 11 && ioctl_vol_calls == levels);
+        prop_note_count = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER_MUTE, 1, &bcvl, 0, NULL, sizeof(other_on), &other_on) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER_VOLUME, 1, &db, 0, NULL, sizeof(minus24), &minus24) == 0);
+        assert(prop_note_count == 0 && ioctl_vol_calls == levels);
+        start(OBJECT_RECEIVER);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(ioctl_vol_calls == levels + 1 && last_vol_muted == 1 && last_vol_below == 192);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &vol, 0, NULL, sizeof(half), &half) == 0);
+        assert(ioctl_vol_calls == levels + 1 && prop_note_count == 0);
+
+        /* A repeated value can retry a failed hardware write without announcing another property change. */
+        volume_fails = true;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &mute, 0, NULL, sizeof(off), &off) == 0);
+        assert(ioctl_vol_calls == levels + 2 && last_vol_muted == 1 && prop_note_count == 3);
+        volume_fails = false;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER_MUTE, 1, &bcvl, 0, NULL, sizeof(off), &off) == 0);
+        assert(ioctl_vol_calls == levels + 3 && last_vol_muted == 0 && prop_note_count == 3);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &mute, 0, NULL, sizeof(off), &off) == 0);
+        assert(ioctl_vol_calls == levels + 3 && prop_note_count == 3);
+        stop(OBJECT_RECEIVER);
     } else if (!strcmp(argv[1], "receiver_route_failure")) {
         assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         start(OBJECT_RECEIVER);
@@ -675,9 +741,9 @@ int main(int argc, char **argv) {
         unsigned src_logs0 = codec_source_logged;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
         assert(codec_source_logged == src_logs0 + 1);
-        /* Identical repeat write does not emit redundant source change log. */
+        prop_note_count = 0;
         assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
-        assert(codec_source_logged == src_logs0 + 1);
+        assert(codec_source_logged == src_logs0 + 1 && prop_note_count == 0);
     } else if (!strcmp(argv[1], "mute_controls_and_partial_list")) {
         /* Speaker and Receiver both expose volume ('vlme') and mute ('mute'/'togl'/'bcvl') child controls. */
         AudioObjectPropertyAddress ctrl_list = { kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, 0 };
@@ -804,8 +870,13 @@ int main(int argc, char **argv) {
 class AudioPluginTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = Path(os.environ.get('AUDIO_PLUGIN_TEST_OUT', ROOT / 'out/audio-plugin-test'))
-        cls.directory.mkdir(parents=True, exist_ok=True)
+        if output := os.environ.get('AUDIO_PLUGIN_TEST_OUT'):
+            cls.directory = Path(output)
+            cls.directory.mkdir(parents=True, exist_ok=True)
+        else:
+            scratch = tempfile.TemporaryDirectory(prefix='audio-plugin-')
+            cls.addClassCleanup(scratch.cleanup)
+            cls.directory = Path(scratch.name)
         harness = cls.directory / 'audio-plugin-host.c'
         harness.write_text(HARNESS.replace('SOURCE_INCLUDE', '#include ' + json.dumps(str(SOURCE.resolve()))))
         cls.binary = cls.directory / 'audio-plugin-host'
@@ -818,7 +889,8 @@ class AudioPluginTest(unittest.TestCase):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
                  'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics',
-                 'receiver_route', 'receiver_route_failure', 'element_boundaries', 'codec_siri_16k_rate_switch',
+                 'receiver_route', 'inactive_streams', 'route_controls', 'receiver_route_failure',
+                 'element_boundaries', 'codec_siri_16k_rate_switch',
                  'diagnostic_visibility', 'mute_controls_and_partial_list', 'volume_nan_and_inf_bounds',
                  'late_sink_and_route_mute_recovery')
         for case in cases:

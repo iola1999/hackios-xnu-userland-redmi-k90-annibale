@@ -261,12 +261,13 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/annibale-audio */
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
-static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+static _Atomic bool inactive[OBJECT_LAST + 1]; /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
 static UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
 static Float32 receiver_volume = 1.0f;  /* the receiver output's volume control, 0 to 1 */
 static UInt32 receiver_muted = 0;       /* explicit mute state on OBJECT_RECEIVER */
 static _Atomic uint32_t output_route = UINT32_MAX; /* Last confirmed route, unknown during a switch or after failure. */
+static bool volume_retry;               /* A failed ioctl still needs the next write of the same value. */
 
 static void
 say(const char *format, ...)
@@ -289,10 +290,9 @@ static Float32 db_to_scalar(Float32 db);
 
 /* Apply the selected output's controls only after its route is confirmed. With the lock held. */
 static void
-volume_to_kernel(void)
+volume_to_kernel(uint32_t route, bool changed)
 {
-	uint32_t route = atomic_load_explicit(&output_route, memory_order_relaxed);
-	if (route == UINT32_MAX) {
+	if ((!changed && !volume_retry) || route != atomic_load_explicit(&output_route, memory_order_relaxed)) {
 		return;
 	}
 	Float32 wanted = route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? receiver_volume : volume;
@@ -302,7 +302,8 @@ volume_to_kernel(void)
 		(muted != 0 || wanted <= 0) ? 1u : 0u
 	};
 
-	if (sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v) < 0) {
+	volume_retry = sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v) < 0;
+	if (volume_retry) {
 		say("annibale: audio: the volume %.3f could not be given to the kernel (%s)\n", wanted, strerror(errno));
 		return;
 	}
@@ -326,7 +327,7 @@ output_route_to_kernel(uint32_t route)
 		return false;
 	}
 	atomic_store_explicit(&output_route, route, memory_order_release);
-	volume_to_kernel();
+	volume_to_kernel(route, true);
 	say("annibale: audio: the output route is %s\n", route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "the receiver" : "the speaker");
 	return true;
 }
@@ -698,7 +699,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 	} else {
 		switch (selector) {
 		case kAudioStreamPropertyIsActive:
-			WORD(!inactive[object]);
+			WORD(!atomic_load_explicit(&inactive[object], memory_order_acquire));
 			break;
 		case kAudioStreamPropertyDirection:
 			WORD(object == d->input);
@@ -931,9 +932,7 @@ set_property_data_inner(AudioServerPlugInDriverRef driver, AudioObjectID object,
 		if (size != sizeof(UInt32)) {
 			return kAudioHardwareBadPropertySizeError;
 		}
-		pthread_mutex_lock(&lock);
-		inactive[object] = *(const UInt32 *)data == 0;
-		pthread_mutex_unlock(&lock);
+		atomic_store_explicit(&inactive[object], *(const UInt32 *)data == 0, memory_order_release);
 		return 0;
 	}
 	if (address->mSelector == kAudioDevicePropertyNominalSampleRate) {
@@ -1081,6 +1080,13 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
+	}
+	/* A callback queued before deactivation must not switch the active output or consume microphone samples. */
+	if (atomic_load_explicit(&inactive[stream], memory_order_acquire)) {
+		if (operation == kAudioServerPlugInIOOperationReadInput && stream == d->input) {
+			memset(buffer, 0, (size_t)frames * sizeof(int16_t) * d->input_channels);
+		}
+		return 0;
 	}
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
 		codec_read(buffer, frames);
