@@ -35,13 +35,17 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
 }
 
 static uint64_t draw_phase_us[6];
-static void *draw_phase_identity;
-static unsigned draw_phase_cuts_now, draw_phase_cuts_prev;
+#ifdef GALLIUM_FREEDRENO
+/* The driver is linked into the same library. These counters and function
+ * addresses are private symbols, so dynamic lookup cannot retrieve them. */
+extern unsigned fd_perf_batch_cuts;
+extern void *fd_perf_draw_vbo_symbol, *fd_perf_context_flush_symbol;
+#endif
+static unsigned draw_phase_cuts_prev;
 /* Vertices and indices walked in this window: the corner rounding is built out of geometry, so a
  * per-draw cost that follows the vertex count is vertex work and one that does not is per-call
  * overhead. */
 static uint64_t draw_phase_verts;
-static void *draw_phase_flush;
 static unsigned draw_phase_count;
 
 /* Cleared if the clock turns out to cost enough that six extra reads a draw would be measuring
@@ -52,42 +56,44 @@ static int draw_phase_marks_on = 1;
 static void
 draw_phase_add(unsigned phase, uint64_t began)
 {
-   if (!draw_phase_marks_on)
+   if (!began || !draw_phase_marks_on)
       return;
-   draw_phase_us[phase] += draw_mark() - began;
+   draw_phase_us[phase] += device_us() - began;
 }
 
 static void
-draw_phase_done(uint64_t began)
+draw_phase_done(uint64_t began, const struct pipe_context *pipe)
 {
    static uint64_t whole;
 
-   whole += draw_mark() - began;
+   if (!began)
+      return;
+   whole += device_us() - began;
    if (++draw_phase_count == 256) {
       /* `draw` keeps its old meaning, the whole of the clear, the draw call and the resolve, so
        * the lines this replaces stay comparable; the three that follow split it. The difference
        * between `total` and the sum of the parts is the work this layer does around the driver's
        * calls, which is what tells a Metal-side cost from a Mesa-side one. */
-      if (draw_phase_identity == NULL) {
-         /* Which function the pipe actually dispatches to. The driver's own fd_draw_vbo and
-          * fd_context_flush are timed inside the pipe library, and both disagree with the time
-          * spent at the call site, so naming the targets settles whether the difference is in the
-          * driver, in a queue in front of it, or in a wrapper nobody has timed. */
-         void *draw_symbol = dlsym(RTLD_DEFAULT, "fd_perf_draw_vbo_symbol");
-         void *flush_symbol = dlsym(RTLD_DEFAULT, "fd_perf_context_flush_symbol");
-         uint64_t spin = 0, spin_was = 0;
+      unsigned cuts = 0;
+#ifdef GALLIUM_FREEDRENO
+      static bool calibrated;
+      cuts = __atomic_load_n(&fd_perf_batch_cuts, __ATOMIC_RELAXED);
+      if (!calibrated) {
+         void *draw = (void *)pipe->draw_vbo, *flush = (void *)pipe->flush;
+         uint64_t spin = 0;
+         calibrated = true;
 
          /* What one pair of clock reads costs, so a later reading of the three phases can be told
           * apart from the cost of the clock itself. */
          for (unsigned i = 0; i < 256; i++) {
-            spin_was = draw_mark();
-            spin += draw_mark() - spin_was;
+            uint64_t spin_was = device_us();
+            spin += device_us() - spin_was;
          }
          printf("rwa draw_vbo: pipe %p %s the timed fd_draw_vbo (%p); flush %p %s the timed "
-                "fd_context_flush (%p); clock pair adds %llu us over 256\n", draw_phase_identity,
-                draw_phase_identity == draw_symbol ? "is" : "is not", draw_symbol,
-                draw_phase_flush, draw_phase_flush == flush_symbol ? "is" : "is not",
-                flush_symbol, (unsigned long long)spin);
+                "fd_context_flush (%p); clock pair adds %llu us over 256\n", draw,
+                draw == fd_perf_draw_vbo_symbol ? "is" : "is not", fd_perf_draw_vbo_symbol,
+                flush, flush == fd_perf_context_flush_symbol ? "is" : "is not",
+                fd_perf_context_flush_symbol, (unsigned long long)spin);
          /* Two reads a draw is the floor; six more are what the split adds. Above a microsecond a
           * pair the marks would be the cost they are meant to measure, so they are dropped and the
           * window carries the answer instead. */
@@ -97,11 +103,9 @@ draw_phase_done(uint64_t began)
                    (unsigned long long)(spin / 256));
          }
       }
-      {
-         unsigned *cuts = dlsym(RTLD_DEFAULT, "fd_perf_batch_cuts");
-
-         draw_phase_cuts_now = cuts ? *cuts : 0;
-      }
+#else
+      (void)pipe;
+#endif
       printf("rwa draw: 256 draws, checks %llu us, attachments+state %llu us, bindings "
              "%llu us, draw %llu us, total %llu us; clear %llu, draw_vbo %llu, resolve %llu, "
              "batch cuts %u, verts %llu\n",
@@ -110,9 +114,9 @@ draw_phase_done(uint64_t began)
               (unsigned long long)(draw_phase_us[3] + draw_phase_us[4] + draw_phase_us[5]),
               (unsigned long long)whole,
               (unsigned long long)draw_phase_us[3], (unsigned long long)draw_phase_us[4],
-              (unsigned long long)draw_phase_us[5], draw_phase_cuts_now - draw_phase_cuts_prev,
+              (unsigned long long)draw_phase_us[5], cuts - draw_phase_cuts_prev,
               (unsigned long long)draw_phase_verts);
-      draw_phase_cuts_prev = draw_phase_cuts_now;
+      draw_phase_cuts_prev = cuts;
       draw_phase_verts = 0;
       for (unsigned i = 0; i < 6; i++)
          draw_phase_us[i] = 0;
@@ -147,8 +151,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * away; a process's first draw carries the library's setup and is the case that matters. */
    uint64_t phase_before[6];
 
-   for (unsigned i = 0; i < 6; i++)
-      phase_before[i] = draw_phase_us[i];
+   if (began)
+      memcpy(phase_before, draw_phase_us, sizeof(phase_before));
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
 
@@ -544,12 +548,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * texture reference each takes, released again below before the caller may destroy
     * the textures under it.
     */
-   if (draw_phase_identity == NULL) {
-      draw_phase_identity = (void *)pipe->draw_vbo;
-      draw_phase_flush = (void *)pipe->flush;
-   }
    draw_phase_add(0, began);
-   mark = draw_mark();
+   mark = began && draw_phase_marks_on ? device_us() : 0;
    if (!rgb2p_prepare_bindings(&render->finfo, &draw->fragment, draw->fragment_buffer_table,
                                draw->fragment_buffer_table_count, fname, why, why_size) ||
        (!render->generated_vertex &&
@@ -795,7 +795,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    state_vertex_elements(device, render->velem);
    pipe->set_vertex_buffers(pipe, nvb, vbs);
    draw_phase_add(1, mark);
-   mark = draw_mark();
+   mark = began && draw_phase_marks_on ? device_us() : 0;
 
    int rc = -1;
    const bool overwrite = render->replaces_color && draw->color && draw->color[0] &&
@@ -871,7 +871,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                   &vbound, why, why_size) != 0)
       goto unbind;
    draw_phase_add(2, mark);
-   mark = draw_mark();
+   mark = began && draw_phase_marks_on ? device_us() : 0;
    unsigned fbfetch_zero =
       rwa_fbfetch_dontcare_mask(draw->color_count, draw->discard, draw->clear_color != NULL,
                                 render->finfo.fbfetch_targets) & ~redirect_mask;
@@ -880,7 +880,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    if (fbfetch_zero)
       clear_fbfetch_dontcare_attachments(pipe, draw, fbfetch_zero);
    draw_phase_add(3, mark);
-   mark = draw_mark();
+   mark = began && draw_phase_marks_on ? device_us() : 0;
    {
       /*
        * The one call both forms go through, which is Gallium's shape and not two of
@@ -913,13 +913,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .count = draw->vertex_count,
          .index_bias = index_size ? draw->base_vertex : 0,
       };
-      draw_phase_verts += sc.count;
+      if (began)
+         draw_phase_verts += sc.count;
       /* Which function the vtable entry points at, on the calls that cost something: a draw
        * reported as 1,374,219 us here while the driver's own timing of fd6_draw_vbos covered at
        * most 26 us means either that this call does not reach fd6_draw_vbos at all, or that the
        * time sits in fd_draw_vbo outside that function. The address decides which. */
       {
-         uint64_t call_began = draw_mark(), call_took;
+         uint64_t call_began = began ? device_us() : 0;
          /* The pass's first draw: what MTLLoadActionDontCare attachments held is not wanted.
           * CoreAnimation's full-screen pass has an RGBA16Float one, 25 MB that every frame read back
           * into GMEM. (Not a redirected one, and not one just zero-cleared for framebuffer fetch.) */
@@ -935,7 +936,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             fd_cbufs_undefined(pipe, 0);
          if ((draw->discard >> 16) != 0 && !device->software)
             fd_cbufs_discard(pipe, draw->discard >> 16 & 0xffu & ~redirect_mask, draw->discard >> 24 & 1u);
-         call_took = draw_mark() - call_began;
+         uint64_t call_took = began ? device_us() - call_began : 0;
          if (call_took > 20000) {
             Dl_info where = { 0 };
             const char *what = dladdr((void *)pipe->draw_vbo, &where) != 0 && where.dli_sname != NULL
@@ -947,7 +948,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
    draw_phase_add(4, mark);
-   mark = draw_mark();
+   mark = began && draw_phase_marks_on ? device_us() : 0;
 
    /* Metal's multisample resolve, which has no call of its own here: a Metal pass is a
     * run of draws carrying the same attachments, and the resolved result is written when
@@ -1020,10 +1021,11 @@ unbind:
    /* One draw that cost more than an eighth of a second, split the same way the window is.
     * `mark` is not used here: the whole draw is what decides whether the split is worth a line,
     * and the six phases are the difference of the accumulators across this call. */
-   if (draw_mark() - began > 125000) {
+   uint64_t elapsed = began ? device_us() - began : 0;
+   if (elapsed > 125000) {
       printf("rwa draw slow: %llu us in all; checks %llu, attachments+state %llu, bindings "
              "%llu, clear %llu, draw_vbo %llu, resolve %llu, %u verts%s\n",
-             (unsigned long long)(draw_mark() - began),
+             (unsigned long long)elapsed,
              (unsigned long long)(draw_phase_us[0] - phase_before[0]),
              (unsigned long long)(draw_phase_us[1] - phase_before[1]),
              (unsigned long long)(draw_phase_us[2] - phase_before[2]),
@@ -1033,7 +1035,7 @@ unbind:
              draw->vertex_count, draw_phase_marks_on ? "" : " (split off)");
       fflush(stdout);
    }
-   draw_phase_done(began);
+   draw_phase_done(began, pipe);
    return rc;
 }
 

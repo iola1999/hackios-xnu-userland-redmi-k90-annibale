@@ -314,6 +314,7 @@ struct pipe_context {
 };
 
 static struct { unsigned fb; } state_count;
+static bool rwa_draw_timing(void) { return false; }
 static void state_count_draw(void) {}
 
 struct rwa_bound_state {

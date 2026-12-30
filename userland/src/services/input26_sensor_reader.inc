@@ -1,7 +1,7 @@
 /*
- * The sensors' one reader. It sleeps in the kernel until a sensor has reported; while the panel is off the motion
- * sensors do not, and nothing here runs. At most 20 passes a second are made of the 130 reports. Part of
- * input26_service.c.
+ * Shared reader for input26_service.c. The kernel wakes it on a new report.
+ * Several motion samples can arrive during the 50 ms between passes, so the
+ * reader takes the latest snapshot of each stream on the next pass.
  */
 #define SENSOR_PASS_US          50000
 

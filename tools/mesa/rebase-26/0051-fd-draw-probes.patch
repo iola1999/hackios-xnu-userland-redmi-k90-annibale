@@ -1,0 +1,1017 @@
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -6,6 +6,7 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+
++#include <mach/mach_time.h>
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+ #include "util/u_draw.h"
+@@ -27,8 +28,8 @@
+
+ /* How many calls arrive at the driver's entry, and how many of those return before anything is
+  * emitted. The layer in front times the call and owns the difference. */
+-unsigned fd_perf_entry_calls, fd_perf_entry_cond, fd_perf_entry_multi;
+-uint64_t fd_perf_checks_sum, fd_perf_checks_seen, fd_perf_checks_worst;
++static uint64_t fd_perf_entry_calls;
++static unsigned fd_perf_entry_cond, fd_perf_entry_multi;
+
+ static uint64_t
+ fd_perf_clock_us(void)
+@@ -383,7 +384,9 @@
+ static void
+ fd_draw_early(const char *branch, uint64_t began)
+ {
+-   uint64_t total = fd_perf_us() - began;
++   if (!began)
++      return;
++   uint64_t total = fd_perf_now_us() - began;
+
+    if (total > 50000) {
+       printf("fd draw early: %s prologue %llu call 0 tail 0 total %llu us\n", branch,
+@@ -400,29 +403,18 @@
+ {
+    struct fd_context *ctx = fd_context(pctx);
+
+-   /* Three points across the call, because the perf window's entry and exit cover only the middle
+-    * one: a draw the layer in front reported as 1,374,219 us while this function's own figures were
+-    * in the tens of milliseconds leaves the prologue (condition check, index upload, a flush the
+-    * batch size forces) and the tail as the only places left. */
+-   static uint64_t fd_draw_call_count;
+-
+-   uint64_t fd_draw_began = fd_perf_us();
+-   uint64_t fd_draw_called = 0, fd_draw_returned = 0;
+-
+-   /* Every 1000th call, so that a round with no slow line can tell "the probe never ran" from "it
+-    * ran and every call was quick". */
+-   if (++fd_draw_call_count % 1000 == 0) {
+-      printf("fd draw calls %llu\n", (unsigned long long) fd_draw_call_count);
+-      fflush(stdout);
+-   }
+-
+-   /* Counted, not timed: a call that returns before anything is emitted still costs the layer in
+-    * front, and telling those apart settles why the call site reports far more time than this
+-    * function does. */
+-   fd_perf_entry_calls++;
+-   if (fd_perf_on()) {
+-      memset(&fd_perf_current, 0, sizeof(fd_perf_current));
+-      fd_perf_current.entry = fd_perf_us();
++   const bool timed = fd_perf_on();
++   struct fd_perf_draw draw, *outer;
++   uint64_t fd_draw_began = 0, fd_draw_called = 0, fd_draw_returned = 0;
++
++   if (timed) {
++      fd_draw_began = fd_perf_now_us();
++      uint64_t calls = __atomic_add_fetch(&fd_perf_entry_calls, 1, __ATOMIC_RELAXED);
++      if (calls % 1000 == 0) {
++         printf("fd draw calls %llu\n", (unsigned long long)calls);
++         fflush(stdout);
++      }
++      draw = (struct fd_perf_draw){ .entry = fd_perf_now_us() };
+    }
+
+    /* for debugging problems with indirect draw, it is convenient
+@@ -440,7 +432,8 @@
+    /* TODO: push down the region versions into the tiles */
+    if (!fd_render_condition_check(pctx)) {
+       fd_draw_early("cond", fd_draw_began);
+-      fd_perf_entry_cond++;
++      if (timed)
++         __atomic_add_fetch(&fd_perf_entry_cond, 1, __ATOMIC_RELAXED);
+       return;
+    }
+
+@@ -456,9 +449,10 @@
+             return;
+          }
+          if (!util_upload_index_buffer(pctx, info, &draws[0], &indexbuf,
+-                                       &index_offset, 4))
++                                       &index_offset, 4)) {
+             fd_draw_early("indexbuf", fd_draw_began);
+             return;
++         }
+          new_info = *info;
+          new_info.index.resource = indexbuf;
+          new_info.has_user_indices = false;
+@@ -470,7 +464,8 @@
+
+    if ((ctx->streamout.num_targets > 0) && (num_draws > 1)) {
+       fd_draw_early("streamout", fd_draw_began);
+-      fd_perf_entry_multi++;
++      if (timed)
++         __atomic_add_fetch(&fd_perf_entry_multi, 1, __ATOMIC_RELAXED);
+       util_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
+       return;
+    }
+@@ -481,8 +476,8 @@
+       goto drop;
+
+    batch_draw_tracking(batch, info, indirect);
+-   if (fd_perf_on())
+-      fd_perf_current.track = fd_perf_us();
++   if (timed)
++      draw.track = fd_perf_now_us();
+
+    while (batch && unlikely(batch->flushed)) {
+       /* The current batch was flushed in batch_draw_tracking()
+@@ -516,12 +511,16 @@
+
+    batch->cost += ctx->draw_cost;
+
+-   fd_draw_called = fd_perf_us();
++   if (timed) {
++      outer = fd_perf_current;
++      fd_perf_current = &draw;
++      fd_draw_called = fd_perf_now_us();
++   }
+    ctx->draw_vbos(ctx, info, drawid_offset, indirect, draws, num_draws, index_offset);
+-   fd_draw_returned = fd_perf_us();
+-   if (fd_perf_on()) {
+-      fd_perf_current.exit = fd_perf_us();
+-      fd_perf_note_driver(&fd_perf_current);
++   if (timed) {
++      fd_draw_returned = fd_perf_now_us();
++      fd_perf_current = outer;
++      draw.exit = fd_perf_now_us();
+    }
+
+    if (unlikely(ctx->stats_users > 0))
+@@ -534,39 +533,26 @@
+
+    assert(!batch->flushed);
+
+-   /* Whether a slow draw waits or computes: fd_batch_check_size submits the batch when it is full, so
+-    * the time it costs is waiting for a submit to be accepted, and the time after it is the driver
+-    * thread's own work. Two sums are enough to tell the two apart. */
+-   {
+-      static uint64_t check_sum, check_worst;
+-
+-      uint64_t began = fd_perf_clock_us();
+-      fd_batch_check_size(batch);
+-      uint64_t took = fd_perf_clock_us() - began;
+-
+-      check_sum += took;
+-      if (took > check_worst)
+-         check_worst = took;
+-      /* One line the moment a check itself is the slow part: the window's figure divides the sum by
+-       * its frames and keeps the worst across the run, so a single 1.37 s wait among hundreds of
+-       * draws cannot be read back out of it without the batch it happened in. */
+-      if (fd_perf_on() && took > 50000) {
++   /* A full batch can submit here. Publish its check and draw together so
++    * a concurrent flush cannot attribute them to different windows. */
++   uint64_t check_began = timed ? fd_perf_clock_us() : 0;
++   fd_batch_check_size(batch);
++   if (timed) {
++      uint64_t took = fd_perf_clock_us() - check_began;
++      fd_perf_note_driver(&draw, took);
++      if (took > 50000) {
+          printf("fd batch check slow: %llu us (cost %u, size %u)\n", (unsigned long long) took,
+                 batch->cost, batch->num_draws);
+          fflush(stdout);
+       }
+-      fd_perf_checks_sum += check_sum - fd_perf_checks_seen;
+-      fd_perf_checks_seen = check_sum;
+-      if (check_worst > fd_perf_checks_worst)
+-         fd_perf_checks_worst = check_worst;
+    }
+    fd_batch_reference(&batch, NULL);
+
+    if (info == &new_info)
+       pipe_resource_reference(&indexbuf, NULL);
+
+-   {
+-      uint64_t ended = fd_perf_us();
++   if (timed) {
++      uint64_t ended = fd_perf_now_us();
+       uint64_t total = ended - fd_draw_began;
+
+       if (total > 50000) {
+@@ -586,57 +572,92 @@
+       pipe_resource_reference(&indexbuf, NULL);
+ }
+
+-/* Nothing here reads the frame's state off this thread: the driver thread writes it and the flush on
+- * this thread closes it, which is also where a slow frame gets its line.
+- */
+ struct fd_perf_frame fd_perf_client, fd_perf_driver;
+-struct fd_perf_draw fd_perf_current;
++__thread struct fd_perf_draw *fd_perf_current;
+ struct fd_perf_window fd_perf_win;
+ unsigned fd_perf_progs, fd_perf_variants;
+ unsigned fd_perf_cache_misses;
+ unsigned fd_perf_slow_us = FD_PERF_SLOW_US;
+-uint64_t fd_perf_checks_sum, fd_perf_checks_seen, fd_perf_checks_worst;
+-
+-/* How many calls arrive at the driver's entry, and how many of those return before anything is
+- * emitted. The layer in front times the call and owns the difference. */
+-
+-
+-/* One line per FD_PERF_WINDOW frames, from the driver thread, covering both threads' figures. The
+- * frame interval is measured between two closes on the driver thread, which is the same clock the
+- * kernel's tl: lines use, so it can be checked against them. */
+-void
+-fd_perf_window_add(uint64_t now, const struct fd_perf_frame *f)
++int fd_perf_enabled = -1;
++static mach_timebase_info_data_t fd_perf_base;
++pthread_mutex_t fd_perf_lock = PTHREAD_MUTEX_INITIALIZER;
++
++uint64_t
++fd_perf_now_us(void)
++{
++   return mach_absolute_time() * fd_perf_base.numer / fd_perf_base.denom / 1000;
++}
++
++static void
++fd_perf_configure(void)
++{
++   const char *wanted = getenv("FD_PERF_DRAW");
++   int on = wanted && wanted[0] == '1';
++
++   if (on) {
++      const char *slow = getenv("FD_PERF_SLOW_US");
++      int value = slow ? atoi(slow) : 0;
++      fd_perf_slow_us = value > 0 ? (unsigned)value : FD_PERF_SLOW_US;
++      mach_timebase_info(&fd_perf_base);
++   }
++   __atomic_store_n(&fd_perf_enabled, on, __ATOMIC_RELEASE);
++   if (on) {
++      printf("perf draw: timing on, frames over %u us are printed, %d frames per summary\n",
++             fd_perf_slow_us, FD_PERF_WINDOW);
++      fflush(stdout);
++   }
++}
++
++int
++fd_perf_init(void)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, fd_perf_configure);
++   return __atomic_load_n(&fd_perf_enabled, __ATOMIC_ACQUIRE);
++}
++
++static unsigned
++fd_perf_delta(const unsigned *counter, unsigned *last)
++{
++   unsigned now = __atomic_load_n(counter, __ATOMIC_RELAXED);
++   unsigned delta = now - *last;
++   *last = now;
++   return delta;
++}
++
++/* tc_flush can drain a driver's work on a different thread. Keep both frame
++ * totals shared, and take a snapshot before releasing the lock for output. */
++uint64_t
++fd_perf_window_add(struct fd_perf_frame *live, struct fd_perf_frame *f)
+ {
+    struct fd_perf_window *w = &fd_perf_win;
+-
+-   if (f == &fd_perf_client) {
+-      /* the client closes once per frame too; its totals ride along in the driver's line */
++   pthread_mutex_lock(&fd_perf_lock);
++   if (!live->draws) {
++      pthread_mutex_unlock(&fd_perf_lock);
++      return 0;
++   }
++   uint64_t now = fd_perf_us();
++   *f = *live;
++   memset(live, 0, sizeof(*live));
++   if (live == &fd_perf_client) {
+       w->client += f->wait;
+       if (f->wait > w->max_client)
+          w->max_client = f->wait;
+-      return;
+-   }
+-
+-   {
+-      static unsigned seen_in, seen_cond, seen_multi;
+-
+-      static unsigned seen_progs, seen_variants, seen_misses;
+-
+-      w->calls += fd_perf_entry_calls - seen_in;
+-      w->calls_cond += fd_perf_entry_cond - seen_cond;
+-      w->calls_multi += fd_perf_entry_multi - seen_multi;
+-      seen_in = fd_perf_entry_calls;
+-      seen_cond = fd_perf_entry_cond;
+-      seen_multi = fd_perf_entry_multi;
+-      /* Calls against variant creations is the reuse question: as many variants as calls means the
+-       * cache never answers twice, far fewer means it does and the cost is the lookup. */
+-      w->prog_calls += fd_perf_progs - seen_progs;
+-      w->prog_variants += fd_perf_variants - seen_variants;
+-      w->prog_builds += fd_perf_cache_misses - seen_misses;
+-      seen_progs = fd_perf_progs;
+-      seen_variants = fd_perf_variants;
+-      seen_misses = fd_perf_cache_misses;
+-   }
++      pthread_mutex_unlock(&fd_perf_lock);
++      return now;
++   }
++
++   static uint64_t seen_in;
++   static unsigned seen_cond, seen_multi;
++   static unsigned seen_progs, seen_variants, seen_misses;
++   uint64_t calls = __atomic_load_n(&fd_perf_entry_calls, __ATOMIC_RELAXED);
++   w->calls += calls - seen_in;
++   seen_in = calls;
++   w->calls_cond += fd_perf_delta(&fd_perf_entry_cond, &seen_cond);
++   w->calls_multi += fd_perf_delta(&fd_perf_entry_multi, &seen_multi);
++   w->prog_calls += fd_perf_delta(&fd_perf_progs, &seen_progs);
++   w->prog_variants += fd_perf_delta(&fd_perf_variants, &seen_variants);
++   w->prog_builds += fd_perf_delta(&fd_perf_cache_misses, &seen_misses);
+    w->frames++;
+    w->draws += f->draws;
+    w->driver += f->driver;
+@@ -647,37 +668,39 @@
+    w->prog += f->prog;
+    w->emit += f->emit;
+    w->draw += f->drawn;
++   static unsigned long flushes;
++   static uint64_t first, elapsed;
+    if (w->last_close) {
+       uint64_t took = now - w->last_close;
+-      static uint64_t first_gap, sum_gap, first_now;
+-      static unsigned long total_flushes;
+-
+       w->interval += took;
+       if (took > w->max_interval)
+          w->max_interval = took;
+-
+-      /* The gaps between one flush and the next have to add up to the time the process spent
+-       * flushing at all. If they do not, the window is not counting what it claims and every rate
+-       * derived from this line is wrong, which is cheap to check here and expensive to discover
+-       * from an analysis three rounds later. */
+-      if (!first_now)
+-         first_now = now;
+-      if (!first_gap)
+-         first_gap = now;
+-      sum_gap += took;
+-      if (++total_flushes % 1024 == 0) {
+-         uint64_t span = now - first_now;
+-         long off = span ? (long) (((sum_gap * 100) / span) - 100) : 0;
+-
+-         printf("perf flush totals: %lu flushes, gaps %llu us of %llu us span, off by %ld%%\n",
+-                total_flushes, (unsigned long long) sum_gap, (unsigned long long) span, off);
+-      }
++      elapsed += took;
++      flushes++;
++   } else {
++      first = now;
+    }
+    w->last_close = now;
+-
+-   if (w->frames < FD_PERF_WINDOW)
+-      return;
+-
++   unsigned long total = flushes;
++   uint64_t sum = elapsed, span = now - first;
++   struct fd_perf_window snapshot;
++   int full = w->frames == FD_PERF_WINDOW;
++   if (full) {
++      snapshot = *w;
++      memset(w, 0, sizeof(*w));
++      w->last_close = now;
++      w->max_check = snapshot.max_check;
++   }
++   pthread_mutex_unlock(&fd_perf_lock);
++
++   if (total && total % 1024 == 0) {
++      long off = span ? (long)((sum * 100) / span) - 100 : 0;
++      printf("perf flush totals: %lu flushes, gaps %llu us of %llu us span, off by %ld%%\n",
++             total, (unsigned long long)sum, (unsigned long long)span, off);
++   }
++   if (!full)
++      return now;
++   w = &snapshot;
+    printf("perf flush %u: %llu us/flush max %llu; %llu draws; batch submit %llu max %llu us; "
+           "driver %llu max %llu; "
+           "own %llu (track %llu prog %llu emit %llu draw %llu); submit %llu max %llu; "
+@@ -686,8 +709,8 @@
+           w->frames, (unsigned long long) (w->interval / w->frames),
+           (unsigned long long) w->max_interval,
+           (unsigned long long) (w->draws / w->frames),
+-          (unsigned long long) (fd_perf_checks_sum / w->frames),
+-          (unsigned long long) fd_perf_checks_worst,
++          (unsigned long long) (w->checks / w->frames),
++          (unsigned long long) w->max_check,
+           (unsigned long long) (w->driver / w->frames), (unsigned long long) w->max_driver,
+           (unsigned long long) (w->own / w->frames),
+           (unsigned long long) (w->track / w->frames), (unsigned long long) (w->prog / w->frames),
+@@ -703,10 +726,7 @@
+           (unsigned long long) (w->prog_variants / w->frames),
+           (unsigned long long) (w->prog_builds / w->frames));
+    fflush(stdout);
+-   memset(w, 0, sizeof(*w));
+-   /* The window resets its counters; the time of the last close has to survive, or the first gap
+-    * of the next window is lost and the gaps no longer add up to the span. */
+-   w->last_close = now;
++   return now;
+ }
+
+ /* This file's draw entry, published so the layer in front can say which function a pipe actually
+@@ -719,9 +739,11 @@
+ {
+    uint64_t took = fd_perf_us() - began;
+
++   pthread_mutex_lock(&fd_perf_lock);
+    fd_perf_win.sync += took;
+    if (took > fd_perf_win.max_sync)
+       fd_perf_win.max_sync = took;
++   pthread_mutex_unlock(&fd_perf_lock);
+ }
+
+ /* The rest of tc_flush before the driver's own flush is entered. */
+@@ -730,9 +752,11 @@
+ {
+    uint64_t took = fd_perf_us() - began;
+
++   pthread_mutex_lock(&fd_perf_lock);
+    fd_perf_win.pass += took;
+    if (took > fd_perf_win.max_pass)
+       fd_perf_win.max_pass = took;
++   pthread_mutex_unlock(&fd_perf_lock);
+ }
+
+ /* fd_context_flush, submit ioctl included. */
+@@ -741,9 +765,11 @@
+ {
+    uint64_t took = fd_perf_us() - began;
+
++   pthread_mutex_lock(&fd_perf_lock);
+    fd_perf_win.submit += took;
+    if (took > fd_perf_win.max_submit)
+       fd_perf_win.max_submit = took;
++   pthread_mutex_unlock(&fd_perf_lock);
+ }
+
+ static void
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -257,7 +257,9 @@
+ static void
+ fd_seg_mark(struct fd_draw_seg_recorder *rec, const char *name)
+ {
+-   uint64_t now = fd_perf_us();
++   if (!rec)
++      return;
++   uint64_t now = fd_perf_now_us();
+
+    if (rec->count && *rec->count < 20) {
+       rec->segs[*rec->count].name = name;
+@@ -267,16 +269,14 @@
+    *rec->cursor = now;
+ }
+
+-/* ir3_cache_lookup, which the program-state segment spends its time in, takes no recorder: it is
+- * shared with other drivers. This hook and the pointer let it add marks to the active draw's cursor
+- * and cost one test on every other draw. */
+-static struct fd_draw_seg_recorder *fd_active_rec;
++/* Program lookup can run concurrently on separate contexts. The recorder
++ * belongs to the drawing thread and points into its current stack frame. */
++static thread_local struct fd_draw_seg_recorder *fd_active_rec;
+
+ extern "C" void
+ fd6_seg_mark_hook(const char *name)
+ {
+-   if (fd_active_rec)
+-      fd_seg_mark(fd_active_rec, name);
++   fd_seg_mark(fd_active_rec, name);
+ }
+
+ template <fd6_pipeline_type PIPELINE>
+@@ -287,8 +287,8 @@
+ {
+    struct fd6_context *fd6_ctx = fd6_context(ctx);
+
+-   if (fd_perf_on())
+-      fd_perf_progs++;
++   if (rec)
++      __atomic_add_fetch(&fd_perf_progs, 1, __ATOMIC_RELAXED);
+
+    struct ir3_cache_key key = {
+          .vs = (struct ir3_shader_state *)ctx->prog.vs,
+@@ -339,8 +339,8 @@
+    fd_seg_mark(rec, "prog_fixup");
+
+    if (ctx->gen_dirty & BIT(FD6_GROUP_PROG)) {
+-      if (fd_perf_on())
+-         fd_perf_variants++;
++      if (rec)
++         __atomic_add_fetch(&fd_perf_variants, 1, __ATOMIC_RELAXED);
+       struct ir3_program_state *s = ir3_cache_lookup(
+             ctx->shader_cache, &key, &ctx->debug);
+       fd_seg_mark(rec, "prog_lookup");
+@@ -375,9 +375,9 @@
+ };
+
+ static struct fd_draw_stamp
+-fd_draw_stamp_take(void)
+-{
+-   return (struct fd_draw_stamp){ fd_perf_us() };
++fd_draw_stamp_take(bool timed)
++{
++   return (struct fd_draw_stamp){ timed ? fd_perf_now_us() : 0 };
+ }
+
+ static void
+@@ -412,7 +412,9 @@
+     * have to be: the three segments after the emit printed nothing while this function's own span
+     * printed on every slow draw. The counter says the probe ran at all, which a threshold alone
+     * cannot. */
+-   struct fd_draw_stamp entry = fd_draw_stamp_take();
++   const bool timed = fd_perf_on();
++   auto *timing = timed ? fd_perf_current : nullptr;
++   struct fd_draw_stamp entry = fd_draw_stamp_take(timed);
+    bool state_said = false;
+
+    /* A cursor over the state emission, advanced after every call that stands on its own. Which calls
+@@ -424,16 +426,8 @@
+    uint64_t cursor = entry.wall;
+    struct fd_draw_seg_recorder rec = { segs, &seg_count, &cursor };
+
+-   auto mark = [&](const char *name) {
+-      uint64_t now = fd_perf_us();
+-
+-      if (seg_count < 20) {
+-         segs[seg_count].name = name;
+-         segs[seg_count].us = now - cursor;
+-         seg_count++;
+-      }
+-      cursor = now;
+-   };
++   auto *recorder = timed ? &rec : nullptr;
++   auto mark = [&](const char *name) { fd_seg_mark(recorder, name); };
+
+    auto say_state = [&]() {
+       uint64_t total = cursor - entry.wall;
+@@ -447,8 +441,9 @@
+       }
+    };
+
+-   if (++fd_draw_vbos_calls % 1000 == 0) {
+-      printf("fd draw vbos calls %llu\n", (unsigned long long) fd_draw_vbos_calls);
++   uint64_t calls = recorder ? __atomic_add_fetch(&fd_draw_vbos_calls, 1, __ATOMIC_RELAXED) : 0;
++   if (calls && calls % 1000 == 0) {
++      printf("fd draw vbos calls %llu\n", (unsigned long long)calls);
+       fflush(stdout);
+    }
+
+@@ -485,16 +480,19 @@
+     * Otherwise we can just use the previous prog state.
+     */
+    if (unlikely(ctx->gen_dirty & BIT(FD6_GROUP_PROG_KEY))) {
+-      fd_active_rec = &rec;
+-      emit.prog = get_program_state<PIPELINE>(ctx, info, &rec);
+-      fd_active_rec = NULL;
++      auto *outer = recorder ? fd_active_rec : nullptr;
++      if (recorder)
++         fd_active_rec = recorder;
++      emit.prog = get_program_state<PIPELINE>(ctx, info, recorder);
++      if (recorder)
++         fd_active_rec = outer;
+    } else {
+       emit.prog = fd6_ctx->prog;
+    }
+    mark("prog_state");
+
+-   if (fd_perf_on())
+-      fd_perf_current.prog = fd_perf_us();
++   if (timing)
++      timing->prog = fd_perf_now_us();
+
+    /* bail if compile failed: */
+    if (!emit.prog)
+@@ -608,13 +606,13 @@
+       }
+    }
+
+-   if (fd_perf_on())
+-      fd_perf_current.emit0 = fd_perf_us();
++   if (timing)
++      timing->emit0 = fd_perf_now_us();
+    if (emit.dirty_groups)
+       fd6_emit_3d_state<PIPELINE, CHIP>(cs, &emit);
+    mark("emit_3d_state");
+-   if (fd_perf_on())
+-      fd_perf_current.emit1 = fd_perf_us();
++   if (timing)
++      timing->emit1 = fd_perf_now_us();
+
+    /* All known firmware versions do not wait for WFI's with CP_DRAW_AUTO.
+     * Plus, for the common case where the counter buffer is written by
+@@ -673,14 +671,14 @@
+       }
+    } else {
+       if (!state_said) {
+-         struct fd_draw_stamp now = fd_draw_stamp_take();
++         struct fd_draw_stamp now = fd_draw_stamp_take(timed);
+
+          say_state();
+          fd_draw_seg_say("state", &entry, &now);
+          state_said = true;
+       }
+       {
+-         struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++         struct fd_draw_stamp began = fd_draw_stamp_take(timed), ended;
+
+          draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
+          /* A failed ir3 variant returns before this point. Keep the original
+@@ -692,7 +690,7 @@
+             ctx->batch->invalidated |= PIPE_CLEAR_COLOR0;
+             perf_debug("full-screen draw skipped colour 0 restore");
+          }
+-         ended = fd_draw_stamp_take();
++         ended = fd_draw_stamp_take(timed);
+          fd_draw_seg_say("emit", &began, &ended);
+       }
+
+@@ -734,17 +732,17 @@
+             assert(!index_offset); /* handled by util_draw_multi() */
+
+             if (!state_said) {
+-               struct fd_draw_stamp now = fd_draw_stamp_take();
++               struct fd_draw_stamp now = fd_draw_stamp_take(timed);
+
+                say_state();
+                fd_draw_seg_say("state", &entry, &now);
+                state_said = true;
+             }
+             {
+-               struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++               struct fd_draw_stamp began = fd_draw_stamp_take(timed), ended;
+
+                draw_emit<DRAW>(cs, &draw0, info, &draws[i], 0);
+-               ended = fd_draw_stamp_take();
++               ended = fd_draw_stamp_take(timed);
+                fd_draw_seg_say("emit", &began, &ended);
+             }
+          }
+@@ -753,22 +751,22 @@
+       }
+    }
+
+-   if (fd_perf_on())
+-      fd_perf_current.draw = fd_perf_us();
++   if (timing)
++      timing->draw = fd_perf_now_us();
+
+    {
+-      struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++      struct fd_draw_stamp began = fd_draw_stamp_take(timed), ended;
+
+       flush_streamout<CHIP>(ctx, cs, &emit);
+-      ended = fd_draw_stamp_take();
++      ended = fd_draw_stamp_take(timed);
+       fd_draw_seg_say("streamout", &began, &ended);
+    }
+
+    {
+-      struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++      struct fd_draw_stamp began = fd_draw_stamp_take(timed), ended;
+
+       fd_context_all_clean(ctx);
+-      ended = fd_draw_stamp_take();
++      ended = fd_draw_stamp_take(timed);
+       fd_draw_seg_say("allclean", &began, &ended);
+    }
+ }
+@@ -787,7 +785,7 @@
+     * round whose caller reported 667, 469 and 417 ms, so the time is in here: the dispatch below,
+     * and then draw_vbos<> itself. Three points, taken only while the window is on. No binding count
+     * is reachable at this level -- the groups are bound inside draw_vbos<> -- hence the 0. */
+-   uint64_t began = fd_perf_on() ? fd_perf_us() : 0;
++   uint64_t began = fd_perf_us();
+    /* Taken one statement later: the dispatch is a branch on indirect and a template call, so `pre`
+     * reads as 0 and its only job is to say so. */
+    uint64_t dispatched = began != 0 ? fd_perf_us() : 0;
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -10,6 +10,7 @@
+
+ #include "util/hash_table.h"
+ #include "util/list.h"
++#include "util/perf_draw.h"
+ #include "util/set.h"
+ #include "util/u_string.h"
+
+@@ -846,7 +847,8 @@
+ fd_batch_check_size(struct fd_batch *batch)
+ {
+    if (batch->num_draws > 100000) {
+-      fd_perf_batch_cuts++;
++      if (fd_perf_on())
++         __atomic_add_fetch(&fd_perf_batch_cuts, 1, __ATOMIC_RELAXED);
+       fd_probe_check_size_flush("draws", batch);
+       fd_batch_flush(batch);
+       return;
+@@ -856,14 +858,16 @@
+    const unsigned limit_bits = 8 * 8 * 1024 * 1024;
+    if ((batch->prim_strm_bits > limit_bits) ||
+        (batch->draw_strm_bits > limit_bits)) {
+-      fd_perf_batch_cuts++;
++      if (fd_perf_on())
++         __atomic_add_fetch(&fd_perf_batch_cuts, 1, __ATOMIC_RELAXED);
+       fd_probe_check_size_flush("bits", batch);
+       fd_batch_flush(batch);
+       return;
+    }
+
+    if (!fd_ringbuffer_check_size(batch->draw)) {
+-      fd_perf_batch_cuts++;
++      if (fd_perf_on())
++         __atomic_add_fetch(&fd_perf_batch_cuts, 1, __ATOMIC_RELAXED);
+       fd_probe_check_size_flush("ring", batch);
+       fd_batch_flush(batch);
+    }
+--- a/src/gallium/auxiliary/util/perf_draw.h
++++ b/src/gallium/auxiliary/util/perf_draw.h
+@@ -7,8 +7,7 @@
+  * with numbers even when the cost sits outside the stamped stages; a frame over FD_PERF_SLOW_US
+  * also prints its own four segments, which is where an individual overrun becomes readable.
+  *
+- * The clock is mach_absolute_time over 1000, the one the kernel's "tl:" lines use, so a line here
+- * lines up with tl: s, tl: Q and tl: v in the same log.
++ * The driver and kernel tl records both use mach_absolute_time converted to microseconds.
+  *
+  * The two sides keep separate state: the client thread writes fd_perf_client, the driver thread
+  * writes fd_perf_driver, and neither reads the other's. Their lines pair up by order in the log.
+@@ -26,23 +25,31 @@
+ #include <stdlib.h>
+ #include <string.h>
+
+-#include <mach/mach_time.h>
+-
+-static inline int fd_perf_on(void);
+-
+-/* mach_absolute_time returns ticks, and one tick is 52.08 ns here (numer 625, denom 12), so dividing
+- * by 1000 alone gives 19.2 times the microseconds. The same conversion as the shim's device_us().
+- * 0 while the timing is off. */
++#include <pthread.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++extern int fd_perf_enabled;
++extern pthread_mutex_t fd_perf_lock;
++
++int fd_perf_init(void);
++
++static inline int
++fd_perf_on(void)
++{
++   int enabled = __atomic_load_n(&fd_perf_enabled, __ATOMIC_ACQUIRE);
++   return enabled < 0 ? fd_perf_init() : enabled;
++}
++
++/* The caller must have observed timing enabled before using the raw clock. */
++uint64_t fd_perf_now_us(void);
++
+ static inline uint64_t
+ fd_perf_us(void)
+ {
+-   static mach_timebase_info_data_t base;
+-
+-   if (!fd_perf_on())
+-      return 0;
+-   if (base.denom == 0)
+-      mach_timebase_info(&base);
+-   return mach_absolute_time() * base.numer / base.denom / 1000;
++   return fd_perf_on() ? fd_perf_now_us() : 0;
+ }
+
+ /* A frame whose own accumulated CPU is beyond this no longer fits a 60 Hz budget (16667 us), and is
+@@ -71,7 +78,7 @@
+    struct fd_perf_draw worst[FD_PERF_WORST];
+ };
+
+-/* One summary line's worth of frames. Filled by both threads, each into its own fields. */
++/* The driver closes each window, including the client totals recorded so far. */
+ struct fd_perf_window {
+    unsigned frames;
+    uint64_t interval, max_interval;          /* between two closes on the driver thread */
+@@ -79,6 +86,7 @@
+    uint64_t draws;
+    uint64_t driver, max_driver;              /* fd_draw_vbo, per frame */
+    uint64_t own, track, prog, emit, draw;    /* inside fd_draw_vbo, summed over the window */
++   uint64_t checks, max_check;               /* total for this window and peak since startup */
+    uint64_t submit, max_submit;              /* fd_context_flush, the ioctl included */
+    uint64_t sync, max_sync;                  /* tc_sync_msg: waiting for the driver thread */
+    uint64_t pass, max_pass;                  /* the rest of tc_flush before fd_context_flush */
+@@ -89,7 +97,7 @@
+ };
+
+ extern struct fd_perf_frame fd_perf_client, fd_perf_driver;
+-extern struct fd_perf_draw fd_perf_current;   /* the driver thread's draw in flight */
++extern __thread struct fd_perf_draw *fd_perf_current;
+ extern struct fd_perf_window fd_perf_win;
+ extern unsigned fd_perf_progs, fd_perf_variants;   /* get_program_state calls and cache lookups */
+ /* ir3_cache_lookup's miss path. Lookups minus misses is how often the cache answered, which is
+@@ -101,33 +109,11 @@
+  * the reading and the per-frame lines would crowd it out. */
+ extern unsigned fd_perf_slow_us;
+
+-void fd_perf_window_add(uint64_t now, const struct fd_perf_frame *f);
++/* Transfer the completed frame to the caller. An empty frame returns zero. */
++uint64_t fd_perf_window_add(struct fd_perf_frame *live, struct fd_perf_frame *frame);
+ void fd_perf_window_submit(uint64_t began);
+ void fd_perf_window_sync(uint64_t began);
+ void fd_perf_window_pass(uint64_t began);
+-
+-static inline int
+-fd_perf_on(void)
+-{
+-   static int on = -1;
+-
+-   if (on < 0) {
+-      const char *wanted = getenv("FD_PERF_DRAW");
+-
+-      on = wanted && wanted[0] == '1';
+-      {
+-         const char *slow = getenv("FD_PERF_SLOW_US");
+-
+-         fd_perf_slow_us = slow && atoi(slow) > 0 ? (unsigned)atoi(slow) : FD_PERF_SLOW_US;
+-      }
+-      if (on) {
+-         printf("perf draw: timing on, frames over %u us are printed, %d frames per summary\n",
+-                fd_perf_slow_us, FD_PERF_WINDOW);
+-         fflush(stdout);
+-      }
+-   }
+-   return on;
+-}
+
+ /* A path that returns before one of the inner stamps leaves that field zero, and subtracting it
+  * would wrap to a number near 2^64 that ruins every sum it lands in. Filling it in from the stamp
+@@ -150,16 +136,18 @@
+ static inline void
+ fd_perf_note_client(struct fd_perf_draw *d)
+ {
++   pthread_mutex_lock(&fd_perf_lock);
+    if (!fd_perf_client.draws)
+       fd_perf_client.first = d->entry;
+    fd_perf_client.draws++;
+    fd_perf_client.wait += d->wait;
+    if (d->wait > fd_perf_client.max_wait)
+       fd_perf_client.max_wait = d->wait;
+-}
+-
+-static inline void
+-fd_perf_note_driver(struct fd_perf_draw *d)
++   pthread_mutex_unlock(&fd_perf_lock);
++}
++
++static inline void
++fd_perf_note_driver(struct fd_perf_draw *d, uint64_t check)
+ {
+    struct fd_perf_draw c = *d;
+    uint64_t driver;
+@@ -171,9 +159,13 @@
+    if (!c.draw) c.draw = c.emit1;
+    driver = c.exit - c.entry;
+
++   pthread_mutex_lock(&fd_perf_lock);
+    if (!fd_perf_driver.draws)
+       fd_perf_driver.first = c.entry;
+    fd_perf_driver.draws++;
++   fd_perf_win.checks += check;
++   if (check > fd_perf_win.max_check)
++      fd_perf_win.max_check = check;
+    fd_perf_driver.driver += driver;
+    fd_perf_driver.track += c.track - c.entry;
+    fd_perf_driver.prog += c.prog - c.track;
+@@ -182,27 +174,29 @@
+    if (driver > fd_perf_driver.max_driver)
+       fd_perf_driver.max_driver = driver;
+    fd_perf_keep_worst(&fd_perf_driver, &c);
++   pthread_mutex_unlock(&fd_perf_lock);
+ }
+
+ /* Called by whichever thread has just finished a frame's worth of draws: the last draw's entry for
+  * the client, the flush that submits it for the driver. */
+ static inline void
+-fd_perf_close(struct fd_perf_frame *f)
+-{
+-   uint64_t now = fd_perf_us();
+-
+-   if (!f->draws) {
+-      f->first = 0;
++fd_perf_close(struct fd_perf_frame *live)
++{
++   if (!fd_perf_on())
+       return;
+-   }
+-   if (now - f->first >= fd_perf_slow_us) {
+-      if (f == &fd_perf_driver) {
++   struct fd_perf_frame frame;
++   uint64_t now = fd_perf_window_add(live, &frame);
++   const struct fd_perf_frame *f = &frame;
++   if (now && now - f->first >= fd_perf_slow_us) {
++      if (live == &fd_perf_driver) {
+          printf("perf driver %llu us: %u draws in %llu us, tracking %llu prog %llu emit %llu "
+                 "draw %llu us, max %llu us, program calls %u cache lookups %u\n",
+                 (unsigned long long) (now - f->first), f->draws, (unsigned long long) f->driver,
+                 (unsigned long long) f->track, (unsigned long long) f->prog,
+                 (unsigned long long) f->emit, (unsigned long long) f->drawn,
+-                (unsigned long long) f->max_driver, fd_perf_progs, fd_perf_variants);
++                (unsigned long long) f->max_driver,
++                __atomic_load_n(&fd_perf_progs, __ATOMIC_RELAXED),
++                __atomic_load_n(&fd_perf_variants, __ATOMIC_RELAXED));
+          for (unsigned i = 0; i < FD_PERF_WORST; i++) {
+             const struct fd_perf_draw *d = &f->worst[i];
+
+@@ -224,12 +218,10 @@
+       }
+       fflush(stdout);
+    }
+-   fd_perf_window_add(now, f);
+-
+-   f->draws = 0;
+-   f->track = f->prog = f->emit = f->drawn = f->driver = 0;
+-   f->wait = f->max_wait = f->max_driver = 0;
+-   memset(f->worst, 0, sizeof(f->worst));
+-}
++}
++
++#ifdef __cplusplus
++}
++#endif
+
+ #endif /* PERF_DRAW_H */
+--- a/src/gallium/drivers/freedreno/ir3/ir3_cache.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+@@ -76,20 +76,24 @@
+ ir3_cache_lookup(struct ir3_cache *cache, const struct ir3_cache_key *key,
+                  struct util_debug_callback *debug)
+ {
++   const bool timed = fd_perf_on();
+    uint32_t hash = key_hash(key);
+-   fd6_seg_mark_hook("prog_hash");
++   if (timed)
++      fd6_seg_mark_hook("prog_hash");
+    struct hash_entry *entry =
+       _mesa_hash_table_search_pre_hashed(cache->ht, hash, key);
+-   fd6_seg_mark_hook("prog_search");
++   if (timed)
++      fd6_seg_mark_hook("prog_search");
+
+    if (entry) {
+-      fd6_seg_mark_hook("prog_hit");
++      if (timed)
++         fd6_seg_mark_hook("prog_hit");
+       return entry->data;
+    }
+
+    /* Past this point the cache has not answered and a program is built for the key. */
+-   if (fd_perf_on())
+-      fd_perf_cache_misses++;
++   if (timed)
++      __atomic_add_fetch(&fd_perf_cache_misses, 1, __ATOMIC_RELAXED);
+
+    MESA_TRACE_FUNC();
+
+@@ -103,7 +107,8 @@
+       [MESA_SHADER_GEOMETRY] = ir3_get_shader(key->gs),
+       [MESA_SHADER_FRAGMENT] = ir3_get_shader(key->fs),
+    };
+-   fd6_seg_mark_hook("prog_shaders");
++   if (timed)
++      fd6_seg_mark_hook("prog_shaders");
+
+    if (shaders[MESA_SHADER_TESS_EVAL] && !shaders[MESA_SHADER_TESS_CTRL]) {
+       struct ir3_shader *vs = shaders[MESA_SHADER_VERTEX];
+@@ -126,11 +131,13 @@
+          variants[stage] = NULL;
+       }
+    }
+-   fd6_seg_mark_hook("prog_build");
++   if (timed)
++      fd6_seg_mark_hook("prog_build");
+
+    struct ir3_compiler *compiler = shaders[MESA_SHADER_VERTEX]->compiler;
+    uint32_t safe_constlens = ir3_trim_constlen(variants, compiler);
+-   fd6_seg_mark_hook("prog_constlen");
++   if (timed)
++      fd6_seg_mark_hook("prog_constlen");
+    shader_key.safe_constlen = true;
+
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+@@ -142,7 +149,8 @@
+             return NULL;
+       }
+    }
+-   fd6_seg_mark_hook("prog_rebuild");
++   if (timed)
++      fd6_seg_mark_hook("prog_rebuild");
+
+    const struct ir3_shader_variant *bs;
+
+@@ -159,7 +167,8 @@
+    } else {
+       bs = variants[MESA_SHADER_VERTEX];
+    }
+-   fd6_seg_mark_hook("prog_binning");
++   if (timed)
++      fd6_seg_mark_hook("prog_binning");
+
+    struct ir3_program_state *state = cache->funcs->create_state(
+       cache->data, bs, variants[MESA_SHADER_VERTEX],

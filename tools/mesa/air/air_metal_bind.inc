@@ -437,23 +437,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
    return 0;
 }
 
-/* A microsecond clock for the two phase timers below: rwa_render_draw's per-draw
- * breakdown and bind_stage's per-call one. It reads the clock the row ring uses, so a phase
- * timed here sits on the timeline of the `tl:` lines the rest of the boot prints. 0 unless
- * FD_PERF_DRAW=1, as the driver's own stamps (util/perf_draw.h): the reads on every draw and
- * bind were most of a fifth of backboardd's samples in kernel-12377-cmd39-bo15.
- */
 static uint64_t
 draw_mark(void)
 {
-   static int timed = -1;
-
-   if (timed < 0) {
-      const char *wanted = getenv("FD_PERF_DRAW");
-
-      timed = wanted && wanted[0] == '1';
-   }
-   return timed ? device_us() : 0;
+   return rwa_draw_timing() ? device_us() : 0;
 }
 
 /* What bind_stage bound, so unbind_stage can take it all back once the fence is in. The
@@ -498,17 +485,18 @@ static unsigned bind_phase_resources;
 static void
 bind_phase_add(unsigned phase, uint64_t began)
 {
-   bind_phase_us[phase] += draw_mark() - began;
+   if (began)
+      bind_phase_us[phase] += device_us() - began;
 }
 
 static void
 bind_phase_done(uint64_t began)
 {
-   if (++bind_phase_calls != 512) {
-      bind_phase_add(BIND_PHASE_TOTAL, began);
+   if (!began)
       return;
-   }
    bind_phase_add(BIND_PHASE_TOTAL, began);
+   if (++bind_phase_calls != 512)
+      return;
    uint64_t calls = bind_phase_calls;
    /* The constant buffer's time is inside the resolve, and printed beside it rather than
     * taken out of the sum.
@@ -579,7 +567,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    unsigned num_views = 0, num_images = 0, num_samplers = 0;
    unsigned rgb2p_samples = 0, cubic_samplers = 0, unlowered_cubic = 0;
 
-   uint64_t resolve_mark = draw_mark();
+   uint64_t resolve_mark = entry ? device_us() : 0;
 
    for (unsigned i = 0; i < info->num_resources; i++) {
       const struct air_resource *r = &info->resources[i];
@@ -740,7 +728,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             cb.user_buffer = (const uint8_t *)b->map + boffset;
             cb.buffer_size = (unsigned)MIN2(left, r->size ? r->size : 65536);
          }
-         uint64_t cb_mark = draw_mark();
+         uint64_t cb_mark = entry ? device_us() : 0;
 
          pipe->set_constant_buffer(pipe, stage, r->slot, &cb);
          bind_phase_add(BIND_PHASE_CONSTANT, cb_mark);
@@ -905,13 +893,14 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    }
 
    bind_phase_add(BIND_PHASE_RESOLVE, resolve_mark);
-   bind_phase_resources += info->num_resources;
+   if (entry)
+      bind_phase_resources += info->num_resources;
 
    /* A sampler in every slot a sampler view went into, whether a sampler was declared
     * for it or not: see default_sampler() -- softpipe dereferences the state of every
     * unit the shader touches, so a slot left empty is a crash rather than a default.
     */
-   uint64_t defaults_mark = draw_mark();
+   uint64_t defaults_mark = entry ? device_us() : 0;
 
    for (unsigned i = 0; i < num_views; i++) {
       if (samplers[i])
@@ -925,22 +914,22 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    }
    bind_phase_add(BIND_PHASE_DEFAULTS, defaults_mark);
 
-   uint64_t mark = draw_mark();
+   uint64_t mark = entry ? device_us() : 0;
 
    if (num_ssbo)
       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
    bind_phase_add(BIND_PHASE_SSBO, mark);
-   mark = draw_mark();
+   mark = entry ? device_us() : 0;
    if (stage != MESA_SHADER_COMPUTE)
       state_views(device, stage, num_views, views);
    else if (num_views)
       pipe->set_sampler_views(pipe, stage, 0, num_views, 0, views);
    bind_phase_add(BIND_PHASE_VIEWS, mark);
-   mark = draw_mark();
+   mark = entry ? device_us() : 0;
    if (num_images)
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
    bind_phase_add(BIND_PHASE_IMAGES, mark);
-   mark = draw_mark();
+   mark = entry ? device_us() : 0;
    if (stage != MESA_SHADER_COMPUTE)
       state_samplers(device, stage, num_samplers, samplers);
    else if (num_samplers)

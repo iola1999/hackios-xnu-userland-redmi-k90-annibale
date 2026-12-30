@@ -27,6 +27,20 @@
 
 #define STATE_UNKNOWN ((void *)~(uintptr_t)0)
 
+/* FD_PERF_DRAW gates the state counters and the bind and draw timers. */
+static bool
+rwa_draw_timing(void)
+{
+   static int enabled = -1;
+   int value = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+   if (value < 0) {
+      const char *flag = getenv("FD_PERF_DRAW");
+      value = flag && flag[0] == '1';
+      __atomic_store_n(&enabled, value, __ATOMIC_RELAXED);
+   }
+   return value;
+}
+
 /* How often each kind of state had to be set, per 4096 framebuffer requests (one per draw): a
  * "rwa state" line in the perf log. A cache that misses shows as sets close to the draws. */
 static struct {
@@ -36,7 +50,7 @@ static struct {
 static void
 state_count_draw(void)
 {
-   if (++state_count.draws < 4096)
+   if (!rwa_draw_timing() || ++state_count.draws < 4096)
       return;
    printf("rwa state: %u draws: framebuffer set %u, viewport %u, state objects %u, views %u, "
           "samplers %u\n", state_count.draws, state_count.fb, state_count.viewport,
@@ -193,7 +207,8 @@ state_framebuffer(struct rwa_device *device, const struct pipe_framebuffer_state
    state_count_draw();
    if (b->fb_set && util_framebuffer_state_equal(&b->fb, fb))
       return;
-   state_count.fb++;
+   if (rwa_draw_timing())
+      state_count.fb++;
    if (b->fb_set) {
       if (device->pipe->texture_barrier)
          device->pipe->texture_barrier(device->pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER | PIPE_TEXTURE_BARRIER_SAMPLER);
@@ -253,7 +268,8 @@ state_viewport(struct rwa_device *device, const struct pipe_viewport_state *vp)
    if (b->viewport_set && memcmp(b->viewport.scale, vp->scale, sizeof(vp->scale)) == 0 &&
        memcmp(b->viewport.translate, vp->translate, sizeof(vp->translate)) == 0)
       return;
-   state_count.viewport++;
+   if (rwa_draw_timing())
+      state_count.viewport++;
    device->pipe->set_viewport_states(device->pipe, 0, 1, vp);
    b->viewport = *vp;
    b->viewport_set = true;
@@ -292,8 +308,9 @@ state_objects(struct rwa_device *device, void *blend, void *dsa, void *rast, voi
    struct pipe_context *pipe = device->pipe;
    struct rwa_bound_state *b = &device->bound;
 
-   state_count.objects += (b->blend != blend) + (b->dsa != dsa) + (b->rast != rast) + (b->vs != vs) +
-                          (b->fs != fs);
+   if (rwa_draw_timing())
+      state_count.objects += (b->blend != blend) + (b->dsa != dsa) + (b->rast != rast) + (b->vs != vs) +
+                             (b->fs != fs);
    if (b->blend != blend)
       pipe->bind_blend_state(pipe, b->blend = blend);
    if (b->dsa != dsa)
@@ -341,7 +358,8 @@ state_views(struct rwa_device *device, mesa_shader_stage stage, unsigned count,
 
    if (!b->views_dirty[s] && count == before && memcmp(b->views[s], views, count * sizeof(*views)) == 0)
       return;
-   state_count.views++;
+   if (rwa_draw_timing())
+      state_count.views++;
    device->pipe->set_sampler_views(device->pipe, stage, 0, count,
                                    before > count ? before - count : 0, views);
    memcpy(b->views[s], views, count * sizeof(*views));
@@ -359,7 +377,8 @@ state_samplers(struct rwa_device *device, mesa_shader_stage stage, unsigned coun
 
    if (count == before && memcmp(b->samplers[s], samplers, count * sizeof(*samplers)) == 0)
       return;
-   state_count.samplers++;
+   if (rwa_draw_timing())
+      state_count.samplers++;
    memcpy(all, samplers, count * sizeof(*samplers));
    device->pipe->bind_sampler_states(device->pipe, stage, 0, MAX2(count, before), all);
    memcpy(b->samplers[s], all, count * sizeof(*samplers));

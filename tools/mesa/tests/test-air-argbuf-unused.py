@@ -747,11 +747,12 @@ def find_replay_dirs() -> tuple[pathlib.Path, pathlib.Path]:
     return src, bld
 
 
-def cut_between(path: pathlib.Path, start: str, end: str) -> str:
+def functions(path: pathlib.Path, first: str, last: str | None = None) -> str:
+    """Mesa's file-scope function bodies end with a brace in column one."""
     text = path.read_text()
-    s = text.index(start)
-    e = text.index(end, s)
-    return text[s:e]
+    start = text.index(first)
+    end = text.index(last, start) if last else start
+    return text[start:text.index("\n}", end) + 2]
 
 
 def main() -> int:
@@ -805,8 +806,8 @@ def main() -> int:
 
         # Part B: ASan+UBSan unit test for air_metal_argbuf.inc (argbuf_member + sparse slots)
         argbuf_inc = AIR_DIR / "air_metal_argbuf.inc"
-        part1 = cut_between(argbuf_inc, "static struct rwa_argbuf_encoding *\nargbuf_find(", "\n/*\n * WHAT A BUFFER'S OFFSET")
-        part2 = cut_between(argbuf_inc, "static int\nargbuf_member(", "\n/*\n * The element type of a texture")
+        part1 = functions(argbuf_inc, "static struct rwa_argbuf_encoding *\nargbuf_find(", "\nargbuf_forget_all(")
+        part2 = functions(argbuf_inc, "static int\nargbuf_member(")
         mem_c = tdp / "argbuf_member_test.c"
         mem_exe = tdp / "argbuf_member_test"
         mem_c.write_text(C_ARGBUF_MEMBER_HARNESS.replace("__ARGBUF_RUNTIME__", part1 + "\n" + part2))
@@ -818,7 +819,7 @@ def main() -> int:
 
         # Part C: ASan+UBSan unit test for check_bindings() in air_metal_bind.inc
         bind_inc = AIR_DIR / "air_metal_bind.inc"
-        cb_body = cut_between(bind_inc, "static int\ncheck_bindings(", "\n/* A microsecond clock")
+        cb_body = functions(bind_inc, "static int\ncheck_bindings(")
         cb_c = tdp / "check_bindings_test.c"
         cb_exe = tdp / "check_bindings_test"
         cb_c.write_text(C_CHECK_BINDINGS_HARNESS.replace("__CHECK_BINDINGS__", cb_body))
@@ -831,8 +832,8 @@ def main() -> int:
         # Part D: ASan+UBSan unit test for yuv_key_for() & rgb2p_prepare_bindings()
         yuv_inc = AIR_DIR / "air_metal_yuv.inc"
         rgb2p_inc = AIR_DIR / "air_metal_rgb2p.inc"
-        yuv_body = cut_between(yuv_inc, "static bool\nyuv_key_for(", "\nstatic bool\nlower_yuv(")
-        rgb2p_body = cut_between(rgb2p_inc, "static bool\nrgb2p_prepare_bindings(", "\nint\nrwa_texture_rgb2p_pass(")
+        yuv_body = functions(yuv_inc, "static bool\nyuv_key_for(")
+        rgb2p_body = functions(rgb2p_inc, "static bool\nrgb2p_prepare_bindings(")
         yr_c = tdp / "yuv_rgb2p_test.c"
         yr_exe = tdp / "yuv_rgb2p_test"
         yr_c.write_text(

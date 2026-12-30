@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Host ASan+UBSan lifecycle and mutation tests for Mesa 0031/0032/0033/0034 heap/cache changes.
+"""Host ASan+UBSan lifecycle and mutation tests for the Freedreno heap and BO cache.
 
-A tree made before 0033 gets it applied to the copies compiled here, so the test runs on the sources
-the next tree is made from either way.
+Apply outstanding heap and cache patches to private copies before compiling.
 """
 
 import argparse
@@ -16,7 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 PATCHES = Path(__file__).resolve().parents[1] / "rebase-26"
 # patches newer than the arm64e tree may be: applied to the copies unless the tree has them already
-LATER = ["0033-fd-heap-clean-one-fence-lock.patch", "0034-fd-bo-purge-on-refusal.patch"]
+LATER = ["0033-fd-heap-clean-one-fence-lock.patch", "0034-fd-bo-purge-on-refusal.patch",
+         "0050-fd-heap-rollback.patch"]
 MESA = ROOT / "hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/mesa-26.2.5"
 BUILD = ROOT / "hackios-xnu-kernel/out/ios26-resume/mesa-arm64e/build"
 
@@ -121,11 +121,16 @@ static uint32_t g_backend_last_size = 0;
 static uint32_t g_backend_close_calls = 0;
 static uint32_t g_map_calls = 0;
 static uint32_t g_unmap_calls = 0;
+static bool fail_descriptor, fail_map;
+
+void *heap_calloc(size_t count, size_t size) {
+    return fail_descriptor ? NULL : calloc(count, size);
+}
 
 void *annibale_drm_map(int fd, uint32_t handle, uint64_t size) {
     (void)fd; (void)handle;
     g_map_calls++;
-    return calloc(1, (size_t)size);
+    return fail_map ? NULL : calloc(1, (size_t)size);
 }
 void annibale_drm_unmap(int fd, uint32_t handle, void *address) {
     (void)fd; (void)handle;
@@ -232,7 +237,37 @@ static void reset_counters(void) {
     g_unmap_calls = 0;
 }
 
+static void test_heap_allocation_rollback(void) {
+    struct fd_device *dev = make_test_device();
+    struct fd_bo_heap *heap = dev->default_heap;
+    const uint64_t capacity = heap->heap.free_size;
+    const unsigned size = FD_BO_HEAP_BLOCK_SIZE - 256;
+
+    fail_descriptor = true;
+    assert(!fd_bo_heap_alloc(heap, size, 0) && heap->heap.free_size == capacity);
+    fail_descriptor = false;
+    g_space_limit = 0;
+    assert(!fd_bo_heap_alloc(heap, size, 0) && heap->heap.free_size == capacity);
+    g_space_limit = UINT64_MAX;
+    fail_map = true;
+    assert(!fd_bo_heap_alloc(heap, size, 0) && heap->heap.free_size == capacity);
+    fail_map = false;
+
+    /* Retry the same range using the block retained by the heap after the failed map. */
+    struct fd_bo *backing = heap->blocks[0];
+    assert(backing && backing->refcnt == 1);
+    struct fd_bo *bo = fd_bo_heap_alloc(heap, size, 0);
+    assert(bo && bo->map && fd_bo_heap_block(bo) == backing && backing->refcnt == 2);
+    fd_bo_del(bo);
+    fd_bo_heap_destroy(dev->default_heap);
+    fd_bo_heap_destroy(dev->ring_heap);
+    fd_bo_cache_cleanup(&dev->bo_cache, 0);
+    assert(g_space_used == 0);
+    free(dev);
+}
+
 int main(void) {
+    test_heap_allocation_rollback();
     struct fd_device *dev = make_test_device();
     struct fd_pipe_control ctrl = { .fence = 0 };
     struct fd_pipe fake_pipe = { .dev = dev, .refcnt = 10, .control = &ctrl };
@@ -638,7 +673,7 @@ def run_build(mesa_dir: Path, build_dir: Path, overrides: dict[str, tuple[str, s
         objs = []
         for fn, extra in [
             (drm_copy / "freedreno_bo_cache.c", ["-Dclock_gettime=test_clock_gettime"]),
-            (drm_copy / "freedreno_bo_heap.c", []),
+            (drm_copy / "freedreno_bo_heap.c", ["-Dcalloc=heap_calloc"]),
             (drm_copy / "freedreno_bo.c", []),
             (mesa_dir / "src/util/vma.c", []),
             (tdir / "harness.c", []),
@@ -667,6 +702,7 @@ def main() -> int:
         raise SystemExit(f"production check failed with rc={rc}")
     if args.mutations:
         mutations = {
+            "missing_heap_rollback": ("freedreno_bo_heap.c", ("util_vma_heap_free(&heap->heap, offset, size);", "")),
             "ring_heap_skip_readonly": ("freedreno_bo.c", ("} else if ((alloc_flags == ring_alloc_flags) &&", "} else if (0 && (alloc_flags == ring_alloc_flags) &&")),
             "ring_demote_missing": ("freedreno_bo.c", ("if (!dev->has_cached_coherent)\n         ring_alloc_flags &= ~FD_BO_CACHED_COHERENT;", "")),
             "default_heap_skip_nomap": ("freedreno_bo.c", ("((alloc_flags == FD_BO_NOMAP) && !(flags & FD_BO_HINT_IMAGE))", "0")),
@@ -695,7 +731,7 @@ def main() -> int:
         for name, (fn, repl) in mutations.items():
             mrc = run_build(args.mesa_dir, args.build_dir, {fn: repl})
             assert mrc != 0, f"mutation {name} escaped"
-        print(f"Mesa 0031/0032/0033/0034 heap and cache mutations detected: {len(mutations)}")
+        print(f"Mesa heap and cache mutations detected: {len(mutations)}")
     return 0
 
 
