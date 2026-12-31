@@ -16,6 +16,7 @@
 /* The memory a no-copy buffer was made over. The driver copies it into the buffer once, at
  * creation, and the caller keeps reading and writing it afterwards; NULL turns the mirror off. */
 void rwa_buffer_set_mirror(struct rwa_buffer *buffer, void *mirror);
+void rwa_buffer_detach_source(struct rwa_buffer *buffer);
 
 /*
  * The caller's memory is read with vm_read_overwrite, a page at a time, never by load: a caller
@@ -42,6 +43,41 @@ mirror_read(const char *from, size_t size, uint64_t *hash, char *into)
       done += n;
    }
    *hash = h;
+   return true;
+}
+
+/* Copy `size` bytes from caller-owned pages into driver-owned `into` through Mach
+ * vm_read_overwrite, never by CPU load. A no-copy buffer's map (rwa_buffer_from_memory)
+ * aliases memory the caller can free or unmap while refresh still runs; a plain load
+ * in rows_hash or texture_subdata faults with SIGSEGV in the malloc gap (seen in WeChat
+ * UIImageJPEGRepresentation Extended-sRGB conversion). Any unmapped chunk fails the
+ * whole snapshot instead of faulting. */
+static bool
+source_read_safe(const char *from, size_t size, char *into)
+{
+   for (size_t done = 0; done < size;) {
+      vm_size_t chunk = (vm_size_t)MIN2(16384, size - done), got = 0;
+      if (vm_read_overwrite(mach_task_self(), (vm_address_t)(uintptr_t)(from + done), chunk,
+                            (vm_address_t)(uintptr_t)(into + done), &got) != KERN_SUCCESS || got != chunk)
+         return false;
+      done += chunk;
+   }
+   return true;
+}
+
+/* Write driver-owned `from` into possibly caller-owned `to` without raw stores: if the
+ * caller's pages are no longer mapped writable, vm_write reports an error instead of
+ * sending the process a SIGSEGV. */
+static bool
+source_write_safe(char *to, size_t size, const char *from)
+{
+   for (size_t done = 0; done < size;) {
+      vm_size_t chunk = (vm_size_t)MIN2(16384, size - done);
+      if (vm_write(mach_task_self(), (vm_address_t)(uintptr_t)(to + done),
+                   (vm_offset_t)(uintptr_t)(from + done), (mach_msg_type_number_t)chunk) != KERN_SUCCESS)
+         return false;
+      done += chunk;
+   }
    return true;
 }
 
@@ -218,22 +254,26 @@ static size_t buffer_texture_span(const struct rwa_buffer_texture *b);
 static char *
 buffer_texture_bytes(struct rwa_buffer_texture *backing, char *why, size_t why_size)
 {
+   if (!backing || !backing->source || !backing->texture || !backing->texture->res)
+      return NULL;
    struct rwa_buffer *source = backing->source;
+   char *map = (char *)__atomic_load_n(&source->map, __ATOMIC_ACQUIRE);
+   size_t source_size = __atomic_load_n(&source->size, __ATOMIC_ACQUIRE);
    unsigned height = util_format_get_nblocksy(backing->texture->res->format,
                                               backing->texture->res->height0);
    size_t row = (size_t)backing->row_bytes;
 
-   if (!source->map) {
+   if (!map) {
       say(why, why_size, "the buffer this texture was laid over is not mapped");
       return NULL;
    }
-   if (backing->offset > source->size || row * height > source->size - backing->offset) {
+   if (backing->offset > source_size || row * height > source_size - backing->offset) {
       say(why, why_size, "%zu bytes a row over %u rows at offset %zu run past the %zu-byte "
                          "buffer this texture was laid over", row, height, backing->offset,
-          source->size);
+          source_size);
       return NULL;
    }
-   return (char *)source->map + backing->offset;
+   return map + backing->offset;
 }
 
 static uint64_t
@@ -265,14 +305,31 @@ static struct {
 static int
 buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_size)
 {
+   if (!backing || !backing->source || !backing->texture || !backing->texture->device)
+      return -1;
    const char *bytes = buffer_texture_bytes(backing, why, why_size);
    size_t span = buffer_texture_span(backing);
    struct pipe_context *pipe = backing->texture->device->pipe;
    struct pipe_transfer *transfer = NULL;
    uint64_t h;
+   char *snapshot;
+   int rc;
 
    if (!bytes)
       return -1;
+   /* Snapshot into driver-owned memory via vm_read_overwrite before hashing or calling
+    * texture_subdata: both do raw loads, which fault if the caller freed its pages. */
+   snapshot = (char *)malloc(span ? span : 1);
+   if (!snapshot || !source_read_safe(bytes, span, snapshot)) {
+      static unsigned skipped_said;
+      if (skipped_said < 32) {
+         skipped_said++;
+         say(why, why_size, "source %p + %zu is no longer fully readable; upload skipped (rc -1)",
+             (const void *)bytes, span);
+      }
+      free(snapshot);
+      return -1;
+   }
    /* The rows are read through the buffer's persistent mapping, which does not wait for the
     * GPU, and a command buffer still running may be writing them as a buffer: in Metal the
     * texture and the buffer are one memory. A read mapping of the range waits for those
@@ -281,13 +338,16 @@ buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_
    if (backing->source->res &&
        pipe_buffer_map_range(pipe, backing->source->res, backing->offset, span, PIPE_MAP_READ, &transfer))
       pipe_buffer_unmap(pipe, transfer);
-   h = rows_hash(bytes, span);
+   h = rows_hash(snapshot, span);
    if (backing->hashed && backing->hash == h) {
+      free(snapshot);
       upload_count.unchanged++;
       return 0;
    }
-   if (rwa_texture_write(backing->texture, 0, 0, NULL, NULL, bytes, backing->row_bytes, why,
-                         why_size) != 0)
+   rc = rwa_texture_write(backing->texture, 0, 0, NULL, NULL, snapshot, backing->row_bytes, why,
+                          why_size);
+   free(snapshot);
+   if (rc != 0)
       return -1;
    upload_count.uploads++;
    buffer_texture_clear_written(backing->texture->device, backing);   /* the texture now holds the buffer's bytes */
@@ -297,36 +357,59 @@ buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_
 }
 
 /* Copy the texture back into the caller's buffer. Mapping the texture for reading waits for
- * the work that wrote it. */
+ * the work that wrote it. Writes into the buffer/mirror go through vm_write from a driver
+ * bounce buffer so pages the caller already freed cannot fault the writer. */
 static int
 buffer_texture_download(struct rwa_buffer_texture *backing, char *why, size_t why_size)
 {
-   char *bytes = buffer_texture_bytes(backing, why, why_size);
-
-   if (bytes)
-      buffer_mirror_pull(backing->source);   /* the caller's other writes, before the results */
-   if (!bytes || rwa_texture_read(backing->texture, 0, 0, NULL, NULL, bytes,
-                                  backing->row_bytes, why, why_size) != 0)
+   if (!backing || !backing->source || !backing->texture)
       return -1;
+   char *bytes = buffer_texture_bytes(backing, why, why_size);
    size_t span = buffer_texture_span(backing);
-   if (backing->source->mirror) {
-      memcpy((char *)backing->source->mirror + backing->offset, bytes, span);
+   char *snapshot;
+   uint64_t h;
+
+   if (!bytes)
+      return -1;
+   buffer_mirror_pull(backing->source);   /* the caller's other writes, before the results */
+   snapshot = (char *)malloc(span ? span : 1);
+   if (!snapshot)
+      return -1;
+   if (rwa_texture_read(backing->texture, 0, 0, NULL, NULL, snapshot,
+                        backing->row_bytes, why, why_size) != 0) {
+      free(snapshot);
+      return -1;
+   }
+   if (!source_write_safe(bytes, span, snapshot)) {
+      static unsigned wskip_said;
+      if (wskip_said < 32) {
+         wskip_said++;
+         say(why, why_size, "destination %p + %zu is not writable; writeback skipped", (void *)bytes, span);
+      }
+      free(snapshot);
+      return -1;
+   }
+   if (backing->source->mirror && backing->offset <= backing->source->size &&
+       span <= backing->source->size - backing->offset) {
+      source_write_safe((char *)backing->source->mirror + backing->offset, span, snapshot);
       backing->source->mirror_hashed = false;
       buffer_mirror_pull(backing->source);
    }
+   h = rows_hash(snapshot, span);
    backing->hashed = true;
-   backing->hash = rows_hash(bytes, span);
+   backing->hash = h;
    /* ANNIBALE_THUMBS diagnostic: what the first writebacks carried, and where to */
    static unsigned said;
    if (said < 64 && getenv("ANNIBALE_THUMBS")) {
       size_t nonzero = 0;
       for (size_t i = 0; i < span; i++)
-         nonzero += bytes[i] != 0;
+         nonzero += snapshot[i] != 0;
       printf("rwa writeback %u: %ux%u %s, %u bytes a row at offset %zu of buffer %p, mirror %p, "
              "%zu of %zu bytes nonzero\n", said++, backing->texture->res->width0,
              backing->texture->res->height0, backing->texture->format_name, backing->row_bytes,
              backing->offset, (void *)backing->source, backing->source->mirror, nonzero, span);
    }
+   free(snapshot);
    buffer_texture_clear_written(backing->texture->device, backing);
    return 0;
 }
@@ -717,9 +800,8 @@ buffer_textures_release(struct rwa_btex_pin *arr, unsigned count, struct rwa_bte
  * finds a null source instead of a dangling one.
  */
 static void
-buffer_textures_forget(struct rwa_buffer *buffer)
+buffer_textures_forget_locked(struct rwa_buffer *buffer)
 {
-   RWA_BTEX_LOCKED;
    struct rwa_buffer_texture **at = &buffer->device->buffer_textures;
 
    while (*at) {
@@ -740,6 +822,34 @@ buffer_textures_forget(struct rwa_buffer *buffer)
          free(backing);
       else
          backing->refs--;
+   }
+}
+
+static void
+buffer_textures_forget(struct rwa_buffer *buffer)
+{
+   RWA_BTEX_LOCKED;
+   buffer_textures_forget_locked(buffer);
+}
+
+/* Detach all buffer-texture wrappers from `buffer` and clear its caller-owned `map`
+ * regardless of outstanding C references on `buffer`. Call this BEFORE running the
+ * caller's deallocator block: while other refs on `rwa_buffer` exist, plain
+ * rwa_buffer_destroy would return early without buffer_textures_forget and leave
+ * refresh reading the caller's freed map. */
+void
+rwa_buffer_detach_source(struct rwa_buffer *buffer)
+{
+   if (!buffer || !buffer->device)
+      return;
+   RWA_LOCKED;
+   {
+      RWA_BTEX_LOCKED;
+      buffer_textures_forget_locked(buffer);
+   }
+   if (!buffer->xfer) {
+      __atomic_store_n(&buffer->size, (size_t)0, __ATOMIC_RELEASE);
+      __atomic_store_n(&buffer->map, (void *)NULL, __ATOMIC_RELEASE);
    }
 }
 
