@@ -9,11 +9,16 @@ rwa_texture_combine_yuv(struct rwa_texture *y, struct rwa_texture *uv,
    RWA_LOCKED;
    bool nv12 = y && uv && y->shape.pixel_format == 10 && uv->shape.pixel_format == 30;
    bool p010 = y && uv && y->shape.pixel_format == 20 && uv->shape.pixel_format == 60;
-   if ((!nv12 && !p010) || y->device != uv->device || y->shape.type != 2 || uv->shape.type != 2 ||
+   bool yuv444 = y && uv && ((y->shape.pixel_format == 10 && uv->shape.pixel_format == 30) ||
+                             (y->shape.pixel_format == 20 && uv->shape.pixel_format == 60)) &&
+                 uv->shape.width == y->shape.width && uv->shape.height == y->shape.height;
+   bool half_uv = y && uv && uv->shape.width == (y->shape.width + 1) / 2 &&
+                  uv->shape.height == (y->shape.height + 1) / 2;
+   if ((!nv12 && !p010 && !yuv444) || (nv12 && p010) ||
+       y->device != uv->device || y->shape.type != 2 || uv->shape.type != 2 ||
        y->shape.sample_count != 1 || uv->shape.sample_count != 1 ||
        texture_levels(y) != 1 || texture_levels(uv) != 1 ||
-       uv->shape.width != (y->shape.width + 1) / 2 ||
-       uv->shape.height != (y->shape.height + 1) / 2 ||
+       (!yuv444 && !half_uv) ||
        !y->shader_read || !uv->shader_read ||
        (matrix != 1 && matrix != 6 && matrix != 9)) {
       say(why, why_size, "combined YCbCr requires R8/RG8 or R16/RG16 2D planes and matrix 1, 6, or 9");
@@ -27,9 +32,11 @@ rwa_texture_combine_yuv(struct rwa_texture *y, struct rwa_texture *uv,
    t->references = 1;
    t->device = y->device;
    t->shape = y->shape;
-   t->shape.pixel_format = p010 ? 505 : 500;
+   bool is444 = !p010 && yuv444;
+   t->shape.pixel_format = p010 ? 505 : (is444 ? 503 : 500);
    t->shape.usage = 1;
-   t->format_name = p010 ? "MTLPixelFormatYCBCR10_420_2P" : "MTLPixelFormatYCBCR8_420_2P";
+   t->format_name = p010 ? "MTLPixelFormatYCBCR10_420_2P" :
+                    (is444 ? "MTLPixelFormatYCBCR8_444_2P" : "MTLPixelFormatYCBCR8_420_2P");
    t->shader_read = true;
    t->layers = 1;
    t->storage_owner = y;
