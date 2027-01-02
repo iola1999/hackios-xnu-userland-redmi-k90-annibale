@@ -2,14 +2,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -81,12 +84,21 @@ var irisinExecutables = map[string]string{
 	"usr/bin/irisin-cli":         "7dcf970225632d376fe0056160b2c7adf5f3ac12406f3ff4a7819be03c01de4c",
 }
 
-func checkTools(root *os.Root) error {
+const pinnedIrisinAppSHA256 = "9ea2d4b5c9b97fc9c919d01aef72f653980767c93d4447291ed50bbc106ad3e8"
+
+func checkToolDirs(root *os.Root) error {
 	for _, name := range []string{".", "usr", "usr/bin", "usr/libexec"} {
 		st, e := root.Lstat(name)
 		if e != nil || !st.IsDir() || st.Mode().Perm()&0022 != 0 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
 			return errors.New("untrusted tool directory")
 		}
+	}
+	return nil
+}
+
+func checkPinnedTools(root *os.Root) error {
+	if err := checkToolDirs(root); err != nil {
+		return err
 	}
 	for name, expected := range irisinExecutables {
 		st, e := root.Lstat(name)
@@ -100,6 +112,358 @@ func checkTools(root *os.Root) error {
 		digest := sha256.Sum256(data)
 		if hex.EncodeToString(digest[:]) != expected {
 			return errors.New("unexpected Irisin tool digest")
+		}
+	}
+	return nil
+}
+
+// Runtime verification for serve-irisin, owngoal, and sync-irisin allows APT
+// upgrades of wiki.qaq.irisin while enforcing root ownership, go-w permissions,
+// single-link regular files, and valid Mach-O headers inside the managed store.
+func checkInstalledTools(root *os.Root) error {
+	if err := checkToolDirs(root); err != nil {
+		return err
+	}
+	for name := range irisinExecutables {
+		st, e := root.Lstat(name)
+		if e != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 32<<20 ||
+			st.Mode().Perm()&0122 != 0100 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() ||
+			st.Sys().(*syscall.Stat_t).Nlink != 1 || !isMachOFile(root, name) {
+			return fmt.Errorf("invalid tool %s", name)
+		}
+	}
+	return nil
+}
+
+func writeAtomic(root *os.Root, name, content string) error {
+	tmp := name + ".new"
+	_ = root.Remove(tmp)
+	if err := writeNew(root, tmp, content); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := root.Rename(tmp, name); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func appIdentityAndBinSHA(app, executable string) (identity, binSHA string, err error) {
+	f, err := os.OpenFile(filepath.Join(app, executable), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > 64<<20 {
+		return "", "", errors.New("invalid installed app")
+	}
+	idHash := sha256.New()
+	binHash := sha256.New()
+	_, _ = io.WriteString(idHash, app+"\n")
+	if _, err = io.CopyN(io.MultiWriter(idHash, binHash), f, st.Size()); err != nil {
+		return "", "", err
+	}
+	return hex.EncodeToString(idHash.Sum(nil)), hex.EncodeToString(binHash.Sum(nil)), nil
+}
+
+func storeAppIdentity(store *os.Root, containerApp, relExec string) (string, error) {
+	f, err := store.OpenFile(relExec, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > 64<<20 {
+		return "", errors.New("invalid store app")
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, containerApp+"\n")
+	if _, err = io.CopyN(h, f, st.Size()); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func irisinOwnedByStore(store *os.Root, ownerRecord, containerApp string) (bool, string, error) {
+	curID, curBinSHA, err := appIdentityAndBinSHA(containerApp, "irisin")
+	if err != nil {
+		return false, "", err
+	}
+	if ownerRecord == curID || curBinSHA == pinnedIrisinAppSHA256 {
+		return true, curID, nil
+	}
+	if store != nil {
+		if storeID, err := storeAppIdentity(store, containerApp, "Applications/irisin.app/irisin"); err == nil && curID == storeID {
+			return true, curID, nil
+		}
+	}
+	return false, curID, nil
+}
+
+func validateStoreIrisinBundle(store *os.Root) error {
+	for _, req := range []string{"Applications/irisin.app/Info.plist", "Applications/irisin.app/irisin"} {
+		st, err := store.Lstat(req)
+		if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 64<<20 {
+			return errors.New("incomplete Irisin bundle")
+		}
+	}
+	var total int64
+	count := 0
+	return fs.WalkDir(store.FS(), "Applications/irisin.app", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		count++
+		if count > 4096 {
+			return errors.New("oversized Irisin bundle")
+		}
+		st, err := store.Lstat(p)
+		if err != nil {
+			return err
+		}
+		sys := st.Sys().(*syscall.Stat_t)
+		if int(sys.Uid) != os.Geteuid() || st.Mode().Perm()&0022 != 0 {
+			return fmt.Errorf("untrusted Irisin bundle entry %s", p)
+		}
+		if st.IsDir() {
+			return nil
+		}
+		if !st.Mode().IsRegular() || sys.Nlink != 1 || st.Size() < 0 || st.Size() > (128<<20)-total {
+			return fmt.Errorf("invalid Irisin bundle entry %s", p)
+		}
+		total += st.Size()
+		return nil
+	})
+}
+
+func irisinBundleMatches(store, containerParent *os.Root) bool {
+	checkOwner := func(st fs.FileInfo) bool {
+		sys := st.Sys().(*syscall.Stat_t)
+		if int(sys.Uid) != os.Geteuid() || st.Mode().Perm()&0022 != 0 {
+			return false
+		}
+		if os.Geteuid() == 0 && sys.Gid != 0 {
+			return false
+		}
+		return true
+	}
+	var compareDir func(srcDir, dstDir string) bool
+	compareDir = func(srcDir, dstDir string) bool {
+		srcSt, err1 := store.Lstat(srcDir)
+		dstSt, err2 := containerParent.Lstat(dstDir)
+		if err1 != nil || err2 != nil || !srcSt.IsDir() || !dstSt.IsDir() || !checkOwner(srcSt) || !checkOwner(dstSt) {
+			return false
+		}
+		srcEntries, err1 := fs.ReadDir(store.FS(), srcDir)
+		dstEntries, err2 := fs.ReadDir(containerParent.FS(), dstDir)
+		if err1 != nil || err2 != nil || len(srcEntries) != len(dstEntries) {
+			return false
+		}
+		for i := range srcEntries {
+			name := srcEntries[i].Name()
+			if name != dstEntries[i].Name() {
+				return false
+			}
+			sp := path.Join(srcDir, name)
+			dp := path.Join(dstDir, name)
+			sst, err1 := store.Lstat(sp)
+			dst, err2 := containerParent.Lstat(dp)
+			if err1 != nil || err2 != nil || !checkOwner(sst) || !checkOwner(dst) {
+				return false
+			}
+			if sst.IsDir() {
+				if !dst.IsDir() || !compareDir(sp, dp) {
+					return false
+				}
+				continue
+			}
+			if !sst.Mode().IsRegular() || !dst.Mode().IsRegular() ||
+				dst.Sys().(*syscall.Stat_t).Nlink != 1 ||
+				(sst.Mode().Perm()&0100) != (dst.Mode().Perm()&0100) ||
+				sst.Size() != dst.Size() {
+				return false
+			}
+			sf, err1 := store.OpenFile(sp, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err1 != nil {
+				return false
+			}
+			df, err2 := containerParent.OpenFile(dp, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err2 != nil {
+				sf.Close()
+				return false
+			}
+			sh := sha256.New()
+			dh := sha256.New()
+			_, err1 = io.CopyN(sh, sf, sst.Size())
+			_, err2 = io.CopyN(dh, df, dst.Size())
+			sf.Close()
+			df.Close()
+			if err1 != nil || err2 != nil || !bytes.Equal(sh.Sum(nil), dh.Sum(nil)) {
+				return false
+			}
+		}
+		return true
+	}
+	return compareDir("Applications/irisin.app", "irisin.app")
+}
+
+// Mirror <store>/Applications/irisin.app into the LaunchServices container
+// bundle as root-owned (0:0), go-w, byte-identical files so irisind's
+// ContainerBundleMirror check succeeds after install, firmware upgrade, and
+// APT upgrades of wiki.qaq.irisin.
+func (in installation) syncIrisinApp(store *os.Root, containerApp string, requireOwner, refreshRegistration bool) error {
+	if containerApp == "" || !filepath.IsAbs(containerApp) || filepath.Clean(containerApp) != containerApp || filepath.Base(containerApp) != "irisin.app" {
+		return errors.New("invalid Irisin container path")
+	}
+	if err := cleanIrisinBundleRootHideLinks(store); err != nil {
+		return err
+	}
+	if err := validateStoreIrisinBundle(store); err != nil {
+		return err
+	}
+	parentDir := filepath.Dir(containerApp)
+	dirSt, err := os.Stat(parentDir)
+	if err != nil || !dirSt.IsDir() || dirSt.Mode().Perm()&0002 != 0 {
+		return errors.New("untrusted Irisin container directory")
+	}
+	containerParent, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return err
+	}
+	defer containerParent.Close()
+	if opened, e := containerParent.Stat("."); e != nil || !os.SameFile(dirSt, opened) {
+		return errors.New("Irisin container directory changed")
+	}
+	if _, err = containerParent.Lstat("irisin.app"); errors.Is(err, fs.ErrNotExist) {
+		if _, oldErr := containerParent.Lstat(".irisin.app.old"); oldErr == nil {
+			_ = containerParent.Rename(".irisin.app.old", "irisin.app")
+		}
+	}
+	_, _, record := in.application()
+	var ownerRecord string
+	if requireOwner {
+		st, e := store.Lstat(record)
+		if errors.Is(e, fs.ErrNotExist) {
+			return nil
+		}
+		if e != nil || !st.Mode().IsRegular() || st.Size() != 64 {
+			return errors.New("invalid ownership record")
+		}
+		b, e := store.ReadFile(record)
+		if e != nil {
+			return e
+		}
+		ownerRecord = string(b)
+		owned, _, e := irisinOwnedByStore(store, ownerRecord, containerApp)
+		if e != nil {
+			return e
+		}
+		if !owned {
+			return nil
+		}
+	}
+	if irisinBundleMatches(store, containerParent) {
+		id, err := appIdentity(containerApp, "irisin")
+		if err != nil {
+			return err
+		}
+		if !requireOwner {
+			return writeNew(store, record, id)
+		}
+		if ownerRecord != id {
+			return writeAtomic(store, record, id)
+		}
+		return nil
+	}
+	_ = containerParent.RemoveAll(".irisin.app.sync")
+	_ = containerParent.RemoveAll(".irisin.app.old")
+	copyErr := fs.WalkDir(store.FS(), "Applications/irisin.app", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel := strings.TrimPrefix(p, "Applications/irisin.app")
+		dst := ".irisin.app.sync" + rel
+		st, e := store.Lstat(p)
+		if e != nil {
+			return e
+		}
+		if st.IsDir() {
+			if e = containerParent.Mkdir(dst, 0755); e != nil {
+				return e
+			}
+			if e = containerParent.Chmod(dst, 0755); e != nil {
+				return e
+			}
+			if os.Geteuid() == 0 {
+				if e = containerParent.Chown(dst, 0, 0); e != nil {
+					return e
+				}
+			}
+			return nil
+		}
+		mode := fs.FileMode(0644)
+		if st.Mode().Perm()&0100 != 0 {
+			mode = 0755
+		}
+		sf, e := store.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if e != nil {
+			return e
+		}
+		df, e := containerParent.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
+		if e != nil {
+			sf.Close()
+			return e
+		}
+		_, copyE := io.CopyN(df, sf, st.Size())
+		if copyE == nil {
+			copyE = df.Sync()
+		}
+		closeE := errors.Join(sf.Close(), df.Close())
+		if copyE != nil || closeE != nil {
+			return errors.Join(copyE, closeE)
+		}
+		if e = containerParent.Chmod(dst, mode); e != nil {
+			return e
+		}
+		if os.Geteuid() == 0 {
+			if e = containerParent.Chown(dst, 0, 0); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if copyErr != nil {
+		_ = containerParent.RemoveAll(".irisin.app.sync")
+		return copyErr
+	}
+	if err = containerParent.Rename("irisin.app", ".irisin.app.old"); err != nil {
+		_ = containerParent.RemoveAll(".irisin.app.sync")
+		return err
+	}
+	if err = containerParent.Rename(".irisin.app.sync", "irisin.app"); err != nil {
+		_ = containerParent.Rename(".irisin.app.old", "irisin.app")
+		_ = containerParent.RemoveAll(".irisin.app.sync")
+		return err
+	}
+	_ = containerParent.RemoveAll(".irisin.app.old")
+	id, err := appIdentity(containerApp, "irisin")
+	if err != nil {
+		return err
+	}
+	if !requireOwner {
+		if err = writeNew(store, record, id); err != nil {
+			return err
+		}
+	} else if ownerRecord != id {
+		if err = writeAtomic(store, record, id); err != nil {
+			return err
+		}
+	}
+	if refreshRegistration && in.run != nil {
+		if _, err = in.run(appInstaller, "modify-registration", containerApp, "User"); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -132,7 +496,7 @@ func (in installation) expandIrisin(stage *os.Root, deb []byte, firmware string)
 	if err != nil {
 		return err
 	}
-	if err = checkTools(stage); err != nil {
+	if err = checkPinnedTools(stage); err != nil {
 		return err
 	}
 	for _, file := range []string{"Applications/irisin.app/Info.plist", "Applications/irisin.app/irisin", "Library/LaunchDaemons/wiki.qaq.irisind.plist"} {
@@ -194,7 +558,7 @@ func (in installation) dispatch(action string) error {
 		in.layout = "Rootless"
 	case "irisin-roothide":
 		in.layout = "RootHide"
-	case "serve-irisin", "owngoal", "stop-irisin":
+	case "serve-irisin", "owngoal", "stop-irisin", "sync-irisin":
 		return in.irisinService(action)
 	default:
 		return errors.New("unknown package action")

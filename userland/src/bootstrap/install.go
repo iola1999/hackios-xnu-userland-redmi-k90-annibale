@@ -158,6 +158,9 @@ func (in installation) register(stage *os.Root) error {
 	if err != nil || p == "" {
 		return errors.New("registration was not confirmed")
 	}
+	if in.layout != "" {
+		return in.syncIrisinApp(stage, p, false, true)
+	}
 	identity, err := appIdentity(p, executable)
 	if err != nil {
 		return err
@@ -194,12 +197,24 @@ func (in installation) unregister(parent *os.Root, dir string) error {
 	if p == "" {
 		return nil
 	}
-	identity, err := appIdentity(p, executable)
-	if err != nil {
-		return err
-	}
-	if string(owner) != identity {
-		return nil
+	if in.layout != "" {
+		var store *os.Root
+		if sr, e := parent.OpenRoot(dir); e == nil {
+			store = sr
+			defer store.Close()
+		}
+		owned, _, err := irisinOwnedByStore(store, string(owner), p)
+		if err != nil || !owned {
+			return err
+		}
+	} else {
+		identity, err := appIdentity(p, executable)
+		if err != nil {
+			return err
+		}
+		if string(owner) != identity {
+			return nil
+		}
 	}
 	if _, err = in.run(appInstaller, "remove", bundleID); err != nil {
 		return err

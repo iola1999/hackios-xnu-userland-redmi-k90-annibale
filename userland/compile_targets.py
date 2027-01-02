@@ -28,11 +28,15 @@ if not (USERLAND_DIR / IRIS_SYS_DIR).is_dir():
 
 if sys.platform == "darwin":
     CLANG_CMD = ["/usr/bin/xcrun", "-sdk", "iphoneos", "clang"]
-    BASE_FLAGS = ["-arch", "arm64e", "-miphoneos-version-min=26.0"]
+    LIPO_CMD = ["/usr/bin/xcrun", "lipo"]
+    COMMON_FLAGS = ["-miphoneos-version-min=26.0"]
 else:
     sdk_path = USERLAND_DIR.parent / "xnu-deps" / "26" / "sdk" / "iPhoneOS.sdk"
     CLANG_CMD = ["xnu-clang"]
-    BASE_FLAGS = ["-arch", "arm64e", "-isysroot", str(sdk_path), "-miphoneos-version-min=26.0"]
+    LIPO_CMD = ["lipo"]
+    COMMON_FLAGS = ["-isysroot", str(sdk_path), "-miphoneos-version-min=26.0"]
+
+BASE_FLAGS = ["-arch", "arm64e", *COMMON_FLAGS]
 
 XCRUN_CLANG = CLANG_CMD
 INC_FLAGS = [
@@ -326,6 +330,7 @@ TARGETS = [
         "name": "libannibale-tweaks.dylib",
         "type": "dylib",
         "install_name": "/annibale/lib/libannibale-tweaks.dylib",
+        "archs": ["arm64", "arm64e"],
         "sources": ["src/inject/inject_tweaks.c", "src/apps/annibale_safemode.c"],
         "flags": ["-O1", "-DANN_SAFEMODE_MINIMAL=1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-lobjc"],
     },
@@ -544,16 +549,23 @@ def ensure_boot_binaries_signed(obj_dir: Path) -> None:
             sign_binary(bin_path)
 
 
-def verify_arm64e_arch(obj_dir: Path) -> None:
-    """PYARCH check: ensure all dynamic binaries are thin arm64e with LIB64 bit."""
+def verify_arm64e_arch(obj_dir: Path, only_names: set[str] | None = None) -> None:
+    """PYARCH check: ensure dynamic binaries are thin arm64e (or fat arm64+arm64e when declared)."""
     MH_MAGIC_64, FAT_MAGIC, FAT_CIGAM = 0xfeedfacf, 0xcafebabe, 0xbebafeca
     CPU_TYPE_ARM64, ARM64E, LIB64 = 0x0100000c, 2, 0x80000000
     MH_EXECUTE, MH_DYLIB, MH_BUNDLE, LC_LOAD_DYLINKER = 2, 6, 8, 0xe
     WANT = ARM64E | LIB64
+    multi_arch = {
+        t["name"]: set(t["archs"])
+        for t in TARGETS
+        if len(t.get("archs", ("arm64e",))) > 1
+    }
     bad = []
 
     for item in sorted(obj_dir.iterdir()):
         if not item.is_file() or item.is_symlink():
+            continue
+        if only_names is not None and item.name not in only_names:
             continue
         try:
             head = item.read_bytes()[:32]
@@ -563,9 +575,43 @@ def verify_arm64e_arch(obj_dir: Path) -> None:
             continue
         magic = struct.unpack("<I", head[:4])[0]
         if magic in (FAT_MAGIC, FAT_CIGAM):
-            bad.append((item.name, "is a fat binary, and gate requires one thin arm64e slice"))
+            want_slices = multi_arch.get(item.name)
+            if not want_slices:
+                bad.append((item.name, "is a fat binary, and gate requires one thin arm64e slice"))
+                continue
+            data = item.read_bytes()
+            if len(data) < 8:
+                bad.append((item.name, "truncated fat header"))
+                continue
+            _, nfat = struct.unpack(">II", data[:8])
+            if not (0 < nfat <= 16) or len(data) < 8 + nfat * 20:
+                bad.append((item.name, f"invalid fat slice count {nfat}"))
+                continue
+            got_slices = set()
+            for idx in range(nfat):
+                ct, cs, off, sz, _ = struct.unpack(">IIIII", data[8 + idx * 20 : 8 + (idx + 1) * 20])
+                if off + 32 > len(data) or off + sz > len(data):
+                    bad.append((item.name, f"fat slice {idx} out of bounds"))
+                    break
+                smagic, sct, scs = struct.unpack("<III", data[off : off + 12])
+                if smagic != MH_MAGIC_64 or ct != CPU_TYPE_ARM64 or sct != CPU_TYPE_ARM64 or cs != scs:
+                    bad.append((item.name, f"fat slice {idx} header mismatch"))
+                    break
+                if cs == 0:
+                    got_slices.add("arm64")
+                elif cs == WANT:
+                    got_slices.add("arm64e")
+                else:
+                    bad.append((item.name, f"fat slice {idx} unexpected cpusubtype 0x{cs:x}"))
+                    break
+            else:
+                if got_slices != want_slices:
+                    bad.append((item.name, f"has slices {sorted(got_slices)}, expected {sorted(want_slices)}"))
             continue
         if magic != MH_MAGIC_64 or len(head) < 32:
+            continue
+        if item.name in multi_arch:
+            bad.append((item.name, f"is a thin binary, expected fat slices {sorted(multi_arch[item.name])}"))
             continue
         cputype, cpusubtype, filetype, ncmds = struct.unpack("<IIII", head[4:20])
         dynamic = False
@@ -642,8 +688,40 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             raise FileNotFoundError(f"Info.plist file not found for {name}: {info_plist_path}")
 
     # Build command line(s) and dependency file list
+    archs = list(target.get("archs", ["arm64e"]))
     dep_files = []
-    if len(sources) == 1:
+    lipo_cmd = None
+    extra_link_cmds = []
+    if len(archs) > 1:
+        compile_cmds = []
+        slice_outs = []
+        for arch in archs:
+            arch_base = ["-arch", arch, *COMMON_FLAGS]
+            obj_files = []
+            for idx, src in enumerate(sources):
+                dep_i = dep_dir / f"{name}_{arch}_{idx}_{src.stem}.d"
+                obj_i = dep_dir / f"{name}_{arch}_{idx}_{src.stem}.o"
+                dep_files.append(dep_i)
+                obj_files.append(obj_i)
+                cmd_i = list(CLANG_CMD) + arch_base + list(INC_FLAGS) + [f"-I{drv_dir}"]
+                cmd_i += target["flags"]
+                cmd_i += ["-Wno-unused-command-line-argument", "-MMD", "-MF", str(dep_i), "-c", str(src), "-o", str(obj_i)]
+                compile_cmds.append(cmd_i)
+            slice_out = dep_dir / f"{name}.{arch}"
+            slice_outs.append(slice_out)
+            s_link = list(CLANG_CMD) + arch_base + list(INC_FLAGS) + [f"-I{drv_dir}"]
+            if target_type == "dylib":
+                s_link += ["-dynamiclib", "-install_name", target["install_name"]]
+            elif target_type == "bundle":
+                s_link.append("-bundle")
+            s_link += target["flags"]
+            if info_plist_path:
+                s_link.append(f"-Wl,-sectcreate,__TEXT,__info_plist,{info_plist_path}")
+            s_link += [str(o) for o in obj_files] + ["-o", str(slice_out)]
+            extra_link_cmds.append(s_link)
+        link_cmd = None
+        lipo_cmd = list(LIPO_CMD) + ["-create", *[str(s) for s in slice_outs], "-output", str(out_path)]
+    elif len(sources) == 1:
         dep_files = [dep_file]
         cmd = list(CLANG_CMD) + list(BASE_FLAGS)
         for inc in INC_FLAGS:
@@ -694,7 +772,10 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
 
     # Preserve argument boundaries. Entries keyed by space-joined commands can
     # have incomplete dependency lists and must be rebuilt on their next use.
-    cmd_hash = hashlib.sha256(json.dumps([compile_cmds, link_cmd]).encode()).hexdigest()
+    if lipo_cmd is not None:
+        cmd_hash = hashlib.sha256(json.dumps([compile_cmds, extra_link_cmds, lipo_cmd]).encode()).hexdigest()
+    else:
+        cmd_hash = hashlib.sha256(json.dumps([compile_cmds, link_cmd]).encode()).hexdigest()
 
     # Check cache: genuine recompilation if cache missing or deps altered
     if not force and out_path.is_file():
@@ -720,7 +801,20 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
             print(f"Error compiling {name}:\n{proc.stderr}", file=sys.stderr)
             raise SystemExit(1)
 
-    if link_cmd:
+    if extra_link_cmds:
+        for s_link in extra_link_cmds:
+            proc_link = subprocess.run(s_link, cwd=USERLAND_DIR, capture_output=True, text=True)
+            if proc_link.returncode != 0:
+                print(f"Error linking {name}:\n{proc_link.stderr}", file=sys.stderr)
+                raise SystemExit(1)
+        proc_lipo = subprocess.run(lipo_cmd, cwd=USERLAND_DIR, capture_output=True, text=True)
+        if proc_lipo.returncode != 0:
+            print(f"Error creating fat binary {name}:\n{proc_lipo.stderr}", file=sys.stderr)
+            raise SystemExit(1)
+        merged = "\n".join(df.read_text(errors="replace") for df in dep_files if df.is_file())
+        if merged:
+            dep_file.write_text(merged)
+    elif link_cmd:
         proc_link = subprocess.run(link_cmd, cwd=USERLAND_DIR, capture_output=True, text=True)
         if proc_link.returncode != 0:
             print(f"Error linking {name}:\n{proc_link.stderr}", file=sys.stderr)
@@ -838,7 +932,8 @@ def main():
     ensure_boot_binaries_signed(obj_dir)
 
     # Architecture verification gate
-    verify_arm64e_arch(obj_dir)
+    only_names = {t["name"] for t in target_list} if (args.target or args.minimal) else None
+    verify_arm64e_arch(obj_dir, only_names=only_names)
 
     print(f"compile_targets.py: {total_targets} targets verified ({compiled_count} compiled, {cached_count} cached up-to-date).")
     return 0

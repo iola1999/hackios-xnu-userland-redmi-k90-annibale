@@ -101,7 +101,8 @@ ann_exec_inject_token_valid(const char *tok)
 static inline bool
 ann_exec_inject_target_denied(const char *tok)
 {
-	return !ann_sm_tweaks_allowed_for_process(tok, true, false, false);
+	return ann_tweak_is_maintenance_process(tok) ||
+	    !ann_sm_tweaks_allowed_for_process(tok, true, false, false);
 }
 
 static inline bool

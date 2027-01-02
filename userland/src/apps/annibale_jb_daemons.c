@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -23,6 +24,18 @@
 #define JBD_ALLOW_MAX_BYTES (16u * 1024u)
 
 /* --- Default POSIX Process Backend --- */
+
+static int posix_launchd_load(void *opaque, const struct ann_jb_paths *paths,
+    const char *label, const char *plist_path, int32_t *out_pid);
+static int posix_launchd_unload(void *opaque, const struct ann_jb_paths *paths,
+    const char *label, const char *plist_path);
+static int posix_launchd_status(void *opaque, const struct ann_jb_paths *paths,
+    const char *label, int32_t *out_pid);
+struct parsed_daemon;
+static void seed_owngoal_defaults_locked(struct ann_jbd_mgr *mgr,
+    const struct parsed_daemon *found, size_t n_found);
+static void jbd_sleep_25ms(void);
+#define JBD_STOP_WAIT_POLLS 20u /* 20 * 25 ms = 500 ms */
 
 static int
 posix_spawn_proc(void *opaque, const char *exec_path, char *const argv[], int32_t *out_pid)
@@ -96,6 +109,9 @@ ann_jbd_mgr_init(struct ann_jbd_mgr *mgr)
 	mgr->ops.spawn_proc = posix_spawn_proc;
 	mgr->ops.signal_proc = posix_signal_proc;
 	mgr->ops.poll_alive = posix_poll_alive;
+	mgr->ops.launchd_load = posix_launchd_load;
+	mgr->ops.launchd_unload = posix_launchd_unload;
+	mgr->ops.launchd_status = posix_launchd_status;
 	if (pthread_mutex_init(&mgr->lock, NULL) == 0) {
 		mgr->lock_ready = true;
 	}
@@ -227,9 +243,12 @@ ann_jbd_program_confined(const struct ann_jb_paths *paths, const char *program,
 
 struct parsed_daemon {
 	char label[128];
+	char program[256];
+	char plist_path[640];
 	char args[ANN_JBD_MAX_ARGS][256];
 	size_t argc;
 	bool keepalive;
+	bool uses_launchd;
 };
 
 static const char *
@@ -288,6 +307,13 @@ parse_launchdaemon_xml(const char *xml, struct parsed_daemon *out)
 			out->keepalive = (*p == '/' || *p == '>');
 		}
 	}
+	out->uses_launchd =
+	    strstr(xml, "<key>MachServices</key>") != NULL ||
+	    strstr(xml, "<key>Sockets</key>") != NULL ||
+	    strstr(xml, "<key>WatchPaths</key>") != NULL ||
+	    strstr(xml, "<key>QueueDirectories</key>") != NULL ||
+	    strstr(xml, "<key>LaunchEvents</key>") != NULL;
+	(void)find_tag_value(xml, "Program", "string", out->program, sizeof(out->program));
 	const char *pa_key = strstr(xml, "<key>ProgramArguments</key>");
 	if (pa_key != NULL) {
 		const char *arr = strstr(pa_key, "<array>");
@@ -315,11 +341,9 @@ parse_launchdaemon_xml(const char *xml, struct parsed_daemon *out)
 			}
 		}
 	}
-	if (out->argc == 0) {
-		if (find_tag_value(xml, "Program", "string", out->args[0], sizeof(out->args[0])) != NULL &&
-		    out->args[0][0] != '\0') {
-			out->argc = 1;
-		}
+	if (out->argc == 0 && out->program[0] != '\0') {
+		snprintf(out->args[0], sizeof(out->args[0]), "%s", out->program);
+		out->argc = 1;
 	}
 	return out->argc > 0;
 }
@@ -555,7 +579,7 @@ static bool
 daemon_keepalive_supervised(const struct parsed_daemon *pd)
 {
 	static const char prefix[] = ANN_JBD_KEEPALIVE_PREFIX;
-	return pd != NULL && pd->keepalive &&
+	return pd != NULL && !pd->uses_launchd && pd->keepalive &&
 	    strncmp(pd->label, prefix, sizeof(prefix) - 1) == 0;
 }
 
@@ -576,10 +600,26 @@ jbd_env_allowed(const struct ann_jb_paths *paths, bool boot_safemode, bool crash
 }
 
 static void
+remember_paths_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths)
+{
+	if (mgr != NULL && paths != NULL && paths->store_dir[0] != '\0') {
+		mgr->last_paths = *paths;
+		mgr->has_last_paths = true;
+	}
+}
+
+static void
 reap_tracked(struct ann_jbd_mgr *mgr)
 {
 	size_t keep = 0;
 	for (size_t i = 0; i < mgr->tracked_count; i++) {
+		if (mgr->tracked[i].is_launchd) {
+			if (keep != i) {
+				mgr->tracked[keep] = mgr->tracked[i];
+			}
+			keep++;
+			continue;
+		}
 		int alive = (mgr->ops.poll_alive != NULL)
 		    ? mgr->ops.poll_alive(mgr->ops.opaque, mgr->tracked[i].pid)
 		    : 0;
@@ -594,30 +634,45 @@ reap_tracked(struct ann_jbd_mgr *mgr)
 	mgr->tracked_count = keep;
 }
 
-static int32_t
-find_tracked_pid(const struct ann_jbd_mgr *mgr, const char *label)
+static const struct ann_jbd_tracked *
+find_tracked_entry(const struct ann_jbd_mgr *mgr, const char *label)
 {
 	for (size_t i = 0; i < mgr->tracked_count; i++) {
 		if (strcmp(mgr->tracked[i].label, label) == 0) {
-			return mgr->tracked[i].pid;
+			return &mgr->tracked[i];
 		}
 	}
-	return 0;
+	return NULL;
+}
+
+static int32_t
+find_tracked_pid(const struct ann_jbd_mgr *mgr, const char *label)
+{
+	const struct ann_jbd_tracked *t = find_tracked_entry(mgr, label);
+	return (t != NULL && !t->is_launchd) ? t->pid : 0;
 }
 
 static void
-record_tracked_pid(struct ann_jbd_mgr *mgr, const char *label, int32_t pid)
+record_tracked_entry(struct ann_jbd_mgr *mgr, const char *label, int32_t pid,
+    bool is_launchd, const char *plist_path)
 {
 	for (size_t i = 0; i < mgr->tracked_count; i++) {
 		if (strcmp(mgr->tracked[i].label, label) == 0) {
 			mgr->tracked[i].pid = pid;
+			mgr->tracked[i].is_launchd = is_launchd;
+			snprintf(mgr->tracked[i].plist_path, sizeof(mgr->tracked[i].plist_path),
+			    "%s", plist_path != NULL ? plist_path : "");
 			return;
 		}
 	}
 	if (mgr->tracked_count < ANN_JBD_MAX_DAEMONS) {
-		snprintf(mgr->tracked[mgr->tracked_count].label, 128, "%s", label);
-		mgr->tracked[mgr->tracked_count].pid = pid;
-		mgr->tracked_count++;
+		struct ann_jbd_tracked *t = &mgr->tracked[mgr->tracked_count++];
+		memset(t, 0, sizeof(*t));
+		snprintf(t->label, sizeof(t->label), "%s", label);
+		t->pid = pid;
+		t->is_launchd = is_launchd;
+		snprintf(t->plist_path, sizeof(t->plist_path),
+		    "%s", plist_path != NULL ? plist_path : "");
 	}
 }
 
@@ -643,6 +698,18 @@ discover_daemons(const struct ann_jb_paths *paths, struct parsed_daemon *out, si
 	if (n < 0 || (size_t)n >= sizeof(ddir)) {
 		return 0;
 	}
+	char store_real[PATH_MAX];
+	if (realpath(paths->store_dir, store_real) == NULL) {
+		return 0;
+	}
+	char ddir_real_prefix[PATH_MAX];
+	int pn = snprintf(ddir_real_prefix, sizeof(ddir_real_prefix), "%s/%s/",
+	    store_real, ANN_JBD_DIR_REL);
+	if (pn < 0 || (size_t)pn >= sizeof(ddir_real_prefix)) {
+		return 0;
+	}
+	size_t ddir_prefix_len = (size_t)pn;
+
 	DIR *dir = opendir(ddir);
 	if (dir == NULL) {
 		return 0;
@@ -663,7 +730,18 @@ discover_daemons(const struct ann_jb_paths *paths, struct parsed_daemon *out, si
 		if (fn < 0 || (size_t)fn >= sizeof(full)) {
 			continue;
 		}
-		if (read_reg_bounded(full, xml, JBD_PLIST_MAX_BYTES) != 0) {
+		struct stat pst;
+		if (lstat(full, &pst) != 0 || !S_ISREG(pst.st_mode) ||
+		    pst.st_uid != geteuid() || (pst.st_mode & 0022) != 0) {
+			continue;
+		}
+		char plist_real[PATH_MAX];
+		if (realpath(full, plist_real) == NULL ||
+		    strncmp(plist_real, ddir_real_prefix, ddir_prefix_len) != 0 ||
+		    strlen(plist_real) >= sizeof(out[0].plist_path)) {
+			continue;
+		}
+		if (read_reg_bounded(plist_real, xml, JBD_PLIST_MAX_BYTES) != 0) {
 			continue;
 		}
 		struct parsed_daemon pd;
@@ -673,6 +751,10 @@ discover_daemons(const struct ann_jb_paths *paths, struct parsed_daemon *out, si
 		if (!ann_jbd_program_confined(paths, pd.args[0], NULL, 0)) {
 			continue;
 		}
+		if (pd.program[0] != '\0' && !ann_jbd_program_confined(paths, pd.program, NULL, 0)) {
+			continue;
+		}
+		snprintf(pd.plist_path, sizeof(pd.plist_path), "%s", plist_real);
 		bool dup = false;
 		for (size_t i = 0; i < count; i++) {
 			if (strcmp(out[i].label, pd.label) == 0) {
@@ -693,6 +775,30 @@ static int
 start_parsed_daemon_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
     const struct parsed_daemon *pd, int32_t *out_pid)
 {
+	remember_paths_locked(mgr, paths);
+	if (pd->uses_launchd) {
+		int32_t lpid = 0;
+		if (mgr->ops.launchd_status != NULL &&
+		    mgr->ops.launchd_status(mgr->ops.opaque, paths, pd->label, &lpid) > 0) {
+			record_tracked_entry(mgr, pd->label, lpid, true, pd->plist_path);
+			if (out_pid != NULL) {
+				*out_pid = lpid;
+			}
+			return 0;
+		}
+		if (mgr->ops.launchd_load == NULL) {
+			return ENOTSUP;
+		}
+		int rc = mgr->ops.launchd_load(mgr->ops.opaque, paths, pd->label, pd->plist_path, &lpid);
+		if (rc != 0) {
+			return rc;
+		}
+		record_tracked_entry(mgr, pd->label, lpid, true, pd->plist_path);
+		if (out_pid != NULL) {
+			*out_pid = lpid;
+		}
+		return 0;
+	}
 	int32_t existing = find_tracked_pid(mgr, pd->label);
 	if (existing > 0) {
 		int alive = (mgr->ops.poll_alive != NULL)
@@ -704,8 +810,9 @@ start_parsed_daemon_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *p
 		}
 		remove_tracked(mgr, pd->label);
 	}
+	const char *prog = pd->program[0] != '\0' ? pd->program : pd->args[0];
 	char resolved[PATH_MAX];
-	if (!ann_jbd_program_confined(paths, pd->args[0], resolved, sizeof(resolved))) {
+	if (!ann_jbd_program_confined(paths, prog, resolved, sizeof(resolved))) {
 		return EACCES;
 	}
 	if (mgr->ops.spawn_proc == NULL) {
@@ -721,11 +828,46 @@ start_parsed_daemon_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *p
 	if (rc != 0) {
 		return rc;
 	}
-	record_tracked_pid(mgr, pd->label, pid);
+	record_tracked_entry(mgr, pd->label, pid, false, pd->plist_path);
 	if (out_pid != NULL) {
 		*out_pid = pid;
 	}
 	return 0;
+}
+
+static void
+stop_one_daemon_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
+    const char *label, const char *plist_hint, bool force_launchd_unload, bool wait_exit)
+{
+	const struct ann_jb_paths *eff_paths = (paths != NULL) ? paths :
+	    (mgr->has_last_paths ? &mgr->last_paths : NULL);
+	const struct ann_jbd_tracked *t = find_tracked_entry(mgr, label);
+	if ((t != NULL && t->is_launchd) || force_launchd_unload) {
+		const char *pl = (plist_hint != NULL && plist_hint[0] != '\0') ? plist_hint :
+		    ((t != NULL && t->plist_path[0] != '\0') ? t->plist_path : NULL);
+		if (eff_paths != NULL && mgr->ops.launchd_unload != NULL) {
+			(void)mgr->ops.launchd_unload(mgr->ops.opaque, eff_paths, label, pl);
+		}
+	} else if (t != NULL && t->pid > 0) {
+		int32_t pid = t->pid;
+		if (mgr->ops.signal_proc != NULL) {
+			(void)mgr->ops.signal_proc(mgr->ops.opaque, pid, SIGTERM);
+		}
+		if (wait_exit && mgr->ops.poll_alive != NULL) {
+			for (unsigned i = 0; i < JBD_STOP_WAIT_POLLS; i++) {
+				if (mgr->ops.poll_alive(mgr->ops.opaque, pid) <= 0) {
+					break;
+				}
+				jbd_sleep_25ms();
+			}
+			if (mgr->ops.poll_alive(mgr->ops.opaque, pid) > 0 && mgr->ops.signal_proc != NULL) {
+				(void)mgr->ops.signal_proc(mgr->ops.opaque, pid, SIGKILL);
+				(void)mgr->ops.poll_alive(mgr->ops.opaque, pid);
+			}
+		}
+	}
+	remove_tracked(mgr, label);
+	remove_sup(mgr, label);
 }
 
 static int
@@ -743,6 +885,7 @@ jbd_list_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
 	if (found == NULL) {
 		return ENOMEM;
 	}
+	remember_paths_locked(mgr, paths);
 	size_t n = discover_daemons(paths, found, ANN_JBD_MAX_DAEMONS);
 	char allowed[ANN_JBD_MAX_DAEMONS][128];
 	size_t n_allow = load_allowlist(mgr->allow_file, allowed);
@@ -753,12 +896,28 @@ jbd_list_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
 		snprintf(e->label, sizeof(e->label), "%s", found[i].label);
 		snprintf(e->program, sizeof(e->program), "%s", found[i].args[0]);
 		e->enabled = allowlist_has(allowed, n_allow, found[i].label);
-		int32_t pid = find_tracked_pid(mgr, found[i].label);
-		int alive = (pid > 0 && mgr->ops.poll_alive != NULL)
-		    ? mgr->ops.poll_alive(mgr->ops.opaque, pid)
-		    : 0;
-		e->pid = alive > 0 ? pid : 0;
-		e->running = alive > 0;
+		if (found[i].uses_launchd) {
+			int32_t lpid = 0;
+			int loaded = (jb.jb_linked && mgr->ops.launchd_status != NULL)
+			    ? mgr->ops.launchd_status(mgr->ops.opaque, paths, found[i].label, &lpid)
+			    : 0;
+			if (loaded > 0) {
+				record_tracked_entry(mgr, found[i].label, lpid, true, found[i].plist_path);
+				e->pid = lpid > 0 ? lpid : 0;
+				e->running = lpid > 0;
+			} else {
+				remove_tracked(mgr, found[i].label);
+				e->pid = 0;
+				e->running = false;
+			}
+		} else {
+			int32_t pid = find_tracked_pid(mgr, found[i].label);
+			int alive = (pid > 0 && mgr->ops.poll_alive != NULL)
+			    ? mgr->ops.poll_alive(mgr->ops.opaque, pid)
+			    : 0;
+			e->pid = alive > 0 ? pid : 0;
+			e->running = alive > 0;
+		}
 	}
 	free(found);
 	*out_count = keep;
@@ -819,15 +978,13 @@ jbd_set_enabled_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths
 			sup_reset(sup);
 		}
 	}
+	remember_paths_locked(mgr, paths);
 	if (enable && allow_start && target != NULL) {
 		rc = start_parsed_daemon_locked(mgr, paths, target, out_pid);
 	} else if (!enable) {
-		int32_t pid = find_tracked_pid(mgr, label);
-		if (pid > 0 && mgr->ops.signal_proc != NULL) {
-			(void)mgr->ops.signal_proc(mgr->ops.opaque, pid, SIGTERM);
-		}
-		remove_tracked(mgr, label);
-		remove_sup(mgr, label);
+		stop_one_daemon_locked(mgr, paths, label,
+		    target != NULL ? target->plist_path : NULL,
+		    target != NULL && target->uses_launchd, false);
 	}
 	free(found);
 	return rc;
@@ -845,18 +1002,21 @@ jbd_boot_start_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
 	if (!jb.jb_enabled || !jb.jb_linked || jb.jb_conflict) {
 		return 0;
 	}
+	remember_paths_locked(mgr, paths);
 	reap_tracked(mgr);
 	clear_sup(mgr);
-	char allowed[ANN_JBD_MAX_DAEMONS][128];
-	size_t n_allow = load_allowlist(mgr->allow_file, allowed);
-	if (n_allow == 0) {
-		return 0;
-	}
 	struct parsed_daemon *found = calloc(ANN_JBD_MAX_DAEMONS, sizeof(*found));
 	if (found == NULL) {
 		return ENOMEM;
 	}
 	size_t n = discover_daemons(paths, found, ANN_JBD_MAX_DAEMONS);
+	seed_owngoal_defaults_locked(mgr, found, n);
+	char allowed[ANN_JBD_MAX_DAEMONS][128];
+	size_t n_allow = load_allowlist(mgr->allow_file, allowed);
+	if (n_allow == 0) {
+		free(found);
+		return 0;
+	}
 	uint32_t started = 0;
 	for (size_t i = 0; i < n; i++) {
 		if (!allowlist_has(allowed, n_allow, found[i].label)) {
@@ -880,32 +1040,66 @@ jbd_boot_start_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
 }
 
 static void
-jbd_stop_all_locked(struct ann_jbd_mgr *mgr)
+jbd_stop_all_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths)
 {
+	const struct ann_jb_paths *eff_paths = (paths != NULL) ? paths :
+	    (mgr->has_last_paths ? &mgr->last_paths : NULL);
 	for (size_t i = 0; i < mgr->tracked_count; i++) {
-		if (mgr->tracked[i].pid > 0 && mgr->ops.signal_proc != NULL) {
+		if (mgr->tracked[i].is_launchd) {
+			if (eff_paths != NULL && mgr->ops.launchd_unload != NULL) {
+				(void)mgr->ops.launchd_unload(mgr->ops.opaque, eff_paths,
+				    mgr->tracked[i].label,
+				    mgr->tracked[i].plist_path[0] != '\0' ? mgr->tracked[i].plist_path : NULL);
+			}
+		} else if (mgr->tracked[i].pid > 0 && mgr->ops.signal_proc != NULL) {
 			(void)mgr->ops.signal_proc(mgr->ops.opaque, mgr->tracked[i].pid, SIGTERM);
 		}
 	}
 	mgr->tracked_count = 0;
 	clear_sup(mgr);
+
+	/* Also unload any discovered launchd jobs loaded directly by package scripts. */
+	if (eff_paths != NULL && mgr->ops.launchd_unload != NULL && mgr->ops.launchd_status != NULL) {
+		struct parsed_daemon *found = calloc(ANN_JBD_MAX_DAEMONS, sizeof(*found));
+		if (found != NULL) {
+			size_t n = discover_daemons(eff_paths, found, ANN_JBD_MAX_DAEMONS);
+			for (size_t i = 0; i < n; i++) {
+				if (!found[i].uses_launchd) {
+					continue;
+				}
+				if (mgr->ops.launchd_status(mgr->ops.opaque, eff_paths, found[i].label, NULL) > 0) {
+					(void)mgr->ops.launchd_unload(mgr->ops.opaque, eff_paths,
+					    found[i].label, found[i].plist_path);
+				}
+			}
+			free(found);
+		}
+	}
 }
 
 static void
 jbd_supervise_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
     bool boot_safemode, bool crash_safemode, int64_t now_ms)
 {
+	remember_paths_locked(mgr, paths);
 	if (mgr->tracked_count == 0 && mgr->sup_count == 0) {
 		return;
 	}
 	if (!jbd_env_allowed(paths, boot_safemode, crash_safemode)) {
-		jbd_stop_all_locked(mgr);
+		jbd_stop_all_locked(mgr, paths);
 		return;
 	}
 
 	/* Drop exited processes; a supervised exit schedules a bounded retry. */
 	size_t keep = 0;
 	for (size_t i = 0; i < mgr->tracked_count; i++) {
+		if (mgr->tracked[i].is_launchd) {
+			if (keep != i) {
+				mgr->tracked[keep] = mgr->tracked[i];
+			}
+			keep++;
+			continue;
+		}
 		int32_t pid = mgr->tracked[i].pid;
 		int alive = (mgr->ops.poll_alive != NULL)
 		    ? mgr->ops.poll_alive(mgr->ops.opaque, pid)
@@ -991,140 +1185,4 @@ jbd_supervise_locked(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
 	free(found);
 }
 
-int
-ann_jbd_list(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
-    struct ann_jbd_entry *out_entries, size_t max_entries, size_t *out_count)
-{
-	if (mgr == NULL || paths == NULL || out_entries == NULL || out_count == NULL) {
-		return EINVAL;
-	}
-	jbd_lock(mgr);
-	int rc = jbd_list_locked(mgr, paths, out_entries, max_entries, out_count);
-	jbd_unlock(mgr);
-	return rc;
-}
-
-int
-ann_jbd_set_enabled(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
-    const char *label, bool enable, bool allow_start, int32_t *out_pid)
-{
-	if (out_pid != NULL) *out_pid = 0;
-	if (mgr == NULL || paths == NULL || !ann_jbd_label_valid(label)) {
-		return EINVAL;
-	}
-	jbd_lock(mgr);
-	int rc = jbd_set_enabled_locked(mgr, paths, label, enable, allow_start, out_pid);
-	jbd_unlock(mgr);
-	return rc;
-}
-
-int
-ann_jbd_boot_start(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
-    bool boot_safemode, bool crash_safemode, uint32_t *out_started)
-{
-	if (out_started != NULL) *out_started = 0;
-	if (mgr == NULL || paths == NULL) {
-		return EINVAL;
-	}
-	jbd_lock(mgr);
-	int rc = jbd_boot_start_locked(mgr, paths, boot_safemode, crash_safemode, out_started);
-	jbd_unlock(mgr);
-	return rc;
-}
-
-void
-ann_jbd_stop_label(struct ann_jbd_mgr *mgr, const char *label)
-{
-	if (mgr == NULL || label == NULL || label[0] == '\0') {
-		return;
-	}
-	jbd_lock(mgr);
-	int32_t pid = find_tracked_pid(mgr, label);
-	if (pid > 0 && mgr->ops.signal_proc != NULL) {
-		(void)mgr->ops.signal_proc(mgr->ops.opaque, pid, SIGTERM);
-	}
-	remove_tracked(mgr, label);
-	remove_sup(mgr, label);
-	jbd_unlock(mgr);
-}
-
-bool
-ann_jbd_needs_tick(struct ann_jbd_mgr *mgr)
-{
-	jbd_lock(mgr);
-	bool needed = mgr->tracked_count != 0 || mgr->sup_count != 0;
-	jbd_unlock(mgr);
-	return needed;
-}
-
-void
-ann_jbd_supervise(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
-    bool boot_safemode, bool crash_safemode, int64_t now_ms)
-{
-	if (mgr == NULL || paths == NULL) {
-		return;
-	}
-	jbd_lock(mgr);
-	jbd_supervise_locked(mgr, paths, boot_safemode, crash_safemode, now_ms);
-	jbd_unlock(mgr);
-}
-
-void
-ann_jbd_stop_all(struct ann_jbd_mgr *mgr)
-{
-	if (mgr == NULL) {
-		return;
-	}
-	jbd_lock(mgr);
-	jbd_stop_all_locked(mgr);
-	jbd_unlock(mgr);
-}
-
-int64_t
-ann_jbd_monotonic_ms(void)
-{
-	struct timespec ts;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-		return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
-	}
-	return (int64_t)time(NULL) * 1000;
-}
-
-int
-ann_respring_springboard(void)
-{
-#ifdef __APPLE__
-	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
-	size_t sz = 0;
-	if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) {
-		return errno ? errno : EIO;
-	}
-	sz += sz / 8 + sizeof(struct kinfo_proc) * 16;
-	struct kinfo_proc *procs = malloc(sz);
-	if (procs == NULL) {
-		return ENOMEM;
-	}
-	if (sysctl(mib, 4, procs, &sz, NULL, 0) != 0) {
-		int err = errno;
-		free(procs);
-		return err;
-	}
-	size_t count = sz / sizeof(struct kinfo_proc);
-	pid_t sb_pid = 0;
-	for (size_t i = 0; i < count; i++) {
-		if (strcmp(procs[i].kp_proc.p_comm, "SpringBoard") == 0 &&
-		    procs[i].kp_eproc.e_ucred.cr_uid == 501 &&
-		    procs[i].kp_proc.p_pid > 1) {
-			sb_pid = procs[i].kp_proc.p_pid;
-			break;
-		}
-	}
-	free(procs);
-	if (sb_pid <= 1) {
-		return ENOENT;
-	}
-	return (kill(sb_pid, SIGTERM) == 0) ? 0 : errno;
-#else
-	return ENOTSUP;
-#endif
-}
+#include "annibale_jb_daemons_launchd.inc"

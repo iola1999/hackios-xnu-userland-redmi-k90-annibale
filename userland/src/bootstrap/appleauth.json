@@ -1,9 +1,9 @@
 {
-  "version": "0.7.0-k90.3",
+  "version": "0.7.0-k90.4",
   "package": "com.annibale.appleauth",
   "architecture": "iphoneos-arm64",
-  "name": "com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb",
-  "url": "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb",
-  "size": 2438420,
-  "sha256": "127642589bd482611502b32046c7060762373ac78c2120d2ca32843753ccd90e"
+  "name": "com.annibale.appleauth_0.7.0-k90.4_iphoneos-arm64.deb",
+  "url": "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.4/com.annibale.appleauth_0.7.0-k90.4_iphoneos-arm64.deb",
+  "size": 2451098,
+  "sha256": "f1c148d05066eaf5bdf6e629fa55f79dc35bade2f4ee9eaaf6034f0088f40181"
 }

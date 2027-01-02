@@ -208,6 +208,9 @@ settingsd_rpc(const char *cmd, char *reply, size_t reply_cap)
 static bool
 tweaks_allowed_for_process(const char *name)
 {
+	if (ann_tweak_is_maintenance_process(name)) {
+		return false;
+	}
 	char bootargs[2048];
 	size_t blen = sizeof(bootargs) - 1;
 	bool boot_sm = false;

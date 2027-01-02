@@ -260,10 +260,11 @@ func TestAppleAuthManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if asset.Version != "0.7.0-k90.3" || asset.Package != appleAuthPackage ||
+	if asset.Version != "0.7.0-k90.4" || asset.Package != appleAuthPackage ||
 		asset.Architecture != appleAuthArchitecture ||
-		asset.Name != "com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb" ||
-		asset.URL != "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.3/com.annibale.appleauth_0.7.0-k90.3_iphoneos-arm64.deb" {
+		asset.Name != "com.annibale.appleauth_0.7.0-k90.4_iphoneos-arm64.deb" ||
+		asset.URL != "https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v0.7.0-k90.4/com.annibale.appleauth_0.7.0-k90.4_iphoneos-arm64.deb" ||
+		asset.Size != 2451098 || asset.SHA256 != "f1c148d05066eaf5bdf6e629fa55f79dc35bade2f4ee9eaaf6034f0088f40181" {
 		t.Fatalf("unexpected embedded Apple Auth manifest: %+v", asset)
 	}
 	valid := appleAuthAsset{
@@ -489,7 +490,7 @@ func TestAppleAuthDistribution(t *testing.T) {
 	}
 	env := newAppleAuthTestEnv(t)
 	env.stage(t, deb, appleAuthManifest)
-	if version, err := env.in.appleAuthInstall(); err != nil || version != "0.7.0-k90.3" {
+	if version, err := env.in.appleAuthInstall(); err != nil || version != "0.7.0-k90.4" {
 		t.Fatalf("distribution install: %q %v", version, err)
 	}
 	for _, rel := range []string{

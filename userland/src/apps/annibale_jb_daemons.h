@@ -46,6 +46,8 @@ struct ann_jbd_entry {
 struct ann_jbd_tracked {
 	char label[128];
 	int32_t pid;
+	bool is_launchd;
+	char plist_path[640];
 };
 
 struct ann_jbd_supervise {
@@ -61,6 +63,14 @@ struct ann_jbd_ops {
 	int (*signal_proc)(void *opaque, int32_t pid, int sig);
 	/* Returns 1 if pid is still running, 0 if exited/gone. */
 	int (*poll_alive)(void *opaque, int32_t pid);
+	/* Manage launchd plists that declare MachServices, Sockets, or WatchPaths. */
+	int (*launchd_load)(void *opaque, const struct ann_jb_paths *paths,
+	    const char *label, const char *plist_path, int32_t *out_pid);
+	int (*launchd_unload)(void *opaque, const struct ann_jb_paths *paths,
+	    const char *label, const char *plist_path);
+	/* Returns 1 if loaded in launchd (*out_pid > 0 when active, 0 when idle), 0 if unloaded. */
+	int (*launchd_status)(void *opaque, const struct ann_jb_paths *paths,
+	    const char *label, int32_t *out_pid);
 	void *opaque;
 };
 
@@ -70,6 +80,8 @@ struct ann_jbd_mgr {
 	size_t tracked_count;
 	struct ann_jbd_supervise sup[ANN_JBD_MAX_DAEMONS];
 	size_t sup_count;
+	struct ann_jb_paths last_paths;
+	bool has_last_paths;
 	struct ann_jbd_ops ops;
 	pthread_mutex_t lock;
 	bool lock_ready;
@@ -101,6 +113,15 @@ void ann_jbd_supervise(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths
 /* Monotonic milliseconds for ann_jbd_supervise(). */
 int64_t ann_jbd_monotonic_ms(void);
 void ann_jbd_stop_all(struct ann_jbd_mgr *mgr);
+/* Seed default OwnGoal local XPC companion daemons once, start allowlisted services,
+ * and unload non-enabled launchd jobs started by package scripts. */
+int  ann_jbd_reconcile_owngoal(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
+    bool boot_safemode, bool crash_safemode);
+/* Gracefully stop any running daemons matching label_prefix and respawn allowlisted ones. */
+int  ann_jbd_restart_prefix(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths,
+    const char *label_prefix, bool boot_safemode, bool crash_safemode);
+/* Stop all tracked and discovered launchd daemons and remove allowlist state files on wipe. */
+void ann_jbd_wipe_state(struct ann_jbd_mgr *mgr, const struct ann_jb_paths *paths);
 
 /* Trigger a clean SpringBoard reload (SIGTERM to UID 501 SpringBoard via sysctl KERN_PROC_ALL). */
 int  ann_respring_springboard(void);

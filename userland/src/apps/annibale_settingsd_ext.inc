@@ -118,6 +118,25 @@ ann_settingsd_sync_exec_inject(struct ann_daemon_ctx *ctx)
 	}
 }
 
+static void
+sync_irisin_if_present(struct ann_daemon_ctx *ctx, const struct ann_jb_state *jb)
+{
+	if (ctx == NULL || jb == NULL || ctx->ops.manage_packages == NULL ||
+	    !jb->jb_enabled || jb->jb_conflict || jb->layout < ANN_JB_ROOTLESS) {
+		return;
+	}
+	if (jb->layout == ANN_JB_ROOTLESS) {
+		char owner_path[768];
+		int n = snprintf(owner_path, sizeof(owner_path), "%s/.irisin-owner", ctx->jb_paths.store_dir);
+		struct stat st;
+		if (n <= 0 || (size_t)n >= sizeof(owner_path) ||
+		    lstat(owner_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+			return;
+		}
+	}
+	(void)ctx->ops.manage_packages(ctx->ops.opaque, "sync-irisin");
+}
+
 static int
 ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 {
@@ -148,6 +167,11 @@ ann_settingsd_load_and_apply_boot(struct ann_daemon_ctx *ctx)
 			}
 		}
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		if (!crash_sm) {
+			struct ann_jb_state jb;
+			ann_jb_query_state(&ctx->jb_paths, false, false, &jb);
+			sync_irisin_if_present(ctx, &jb);
+		}
 		/* Bring up user-enabled jb daemons before the settings apply pass so
 		 * the local Apple Auth services listen before early auth daemons run. */
 		(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, false, crash_sm, NULL);
@@ -433,224 +457,11 @@ serial_override_clear_impl(struct ann_daemon_ctx *ctx, const char *key, bool all
 	return true;
 }
 
-#define ANN_APPLE_AUTH_VERSION_REL "var/db/annibale-appleauth/version"
-
-/* Read the installed compatibility-package version from the managed Rootless store. */
-static int
-apple_auth_read_version(const struct ann_daemon_ctx *ctx, char *out, size_t cap)
-{
-	if (ctx == NULL || out == NULL || cap < 2) {
-		return EINVAL;
-	}
-	out[0] = '\0';
-	char path[768];
-	int n = snprintf(path, sizeof(path), "%s/%s", ctx->jb_paths.store_dir,
-	    ANN_APPLE_AUTH_VERSION_REL);
-	if (n < 0 || (size_t)n >= sizeof(path)) {
-		return ENAMETOOLONG;
-	}
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
-		return errno;
-	}
-	struct stat st;
-	if (fstat(fd, &st) != 0) {
-		int err = errno;
-		close(fd);
-		return err;
-	}
-	if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size >= 128) {
-		close(fd);
-		return EINVAL;
-	}
-	char buf[128];
-	size_t got = 0;
-	while (got + 1 < sizeof(buf)) {
-		ssize_t r = read(fd, buf + got, sizeof(buf) - 1 - got);
-		if (r < 0) {
-			if (errno == EINTR) continue;
-			int err = errno;
-			close(fd);
-			return err;
-		}
-		if (r == 0) break;
-		got += (size_t)r;
-	}
-	close(fd);
-	buf[got] = '\0';
-	while (got > 0 && (buf[got - 1] == '\n' || buf[got - 1] == '\r' ||
-	    buf[got - 1] == ' ' || buf[got - 1] == '\t')) {
-		buf[--got] = '\0';
-	}
-	if (got == 0 || got >= cap || got >= 64) {
-		return EINVAL;
-	}
-	for (size_t i = 0; i < got; i++) {
-		unsigned char c = (unsigned char)buf[i];
-		bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-		    (c >= 'a' && c <= 'z') || c == '.' || c == '+' || c == '~' || c == '-';
-		if (!ok) {
-			return EINVAL;
-		}
-	}
-	memcpy(out, buf, got + 1);
-	return 0;
-}
-
-#define ANN_JB_PROGRESS_TAIL_BYTES 16384u
-
-/*
- * Read at most the last 16 KiB of the iris install log. The file may grow
- * while OwnGoal is installing, so open the path afresh, seek to the tail, and
- * never read or stat into memory more than one bounded buffer. Missing or
- * unreadable logs report 0/0 with done=0.
- */
-static void
-jb_progress_read(const struct ann_daemon_ctx *ctx, long *out_step, long *out_total, int *out_done)
-{
-	*out_step = 0;
-	*out_total = 0;
-	*out_done = 0;
-	if (ctx == NULL) {
-		return;
-	}
-	char path[768];
-	int pn = snprintf(path, sizeof(path), "%s/var/log/irisin-install.log",
-	    ctx->jb_paths.store_dir);
-	if (pn < 0 || (size_t)pn >= sizeof(path)) {
-		return;
-	}
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
-		return;
-	}
-	struct stat st;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-		close(fd);
-		return;
-	}
-	off_t offset = st.st_size > (off_t)ANN_JB_PROGRESS_TAIL_BYTES ?
-	    st.st_size - (off_t)ANN_JB_PROGRESS_TAIL_BYTES : 0;
-	if (lseek(fd, offset, SEEK_SET) == (off_t)-1) {
-		close(fd);
-		return;
-	}
-	char buf[ANN_JB_PROGRESS_TAIL_BYTES + 1u];
-	size_t got = 0;
-	while (got < ANN_JB_PROGRESS_TAIL_BYTES) {
-		ssize_t r = read(fd, buf + got, ANN_JB_PROGRESS_TAIL_BYTES - got);
-		if (r < 0) {
-			if (errno == EINTR) continue;
-			close(fd);
-			return; /* read failure: report 0/0 rather than partial data */
-		}
-		if (r == 0) break;
-		got += (size_t)r;
-	}
-	close(fd);
-	if (got == 0) {
-		return;
-	}
-	buf[got] = '\0';
-	const char *text = buf;
-	if (offset > 0) {
-		const char *nl = strchr(buf, '\n');
-		text = (nl != NULL) ? nl + 1 : buf + got;
-	}
-	long step = 0, total = 0;
-	for (const char *p = text; *p != '\0'; p++) {
-		if (*p != '[') continue;
-		const char *q = p + 1;
-		long n = 0, m = 0;
-		int nd = 0, md = 0;
-		while (*q >= '0' && *q <= '9' && nd < 9) {
-			n = n * 10 + (*q - '0');
-			q++;
-			nd++;
-		}
-		if (nd == 0 || *q != '/') continue;
-		q++;
-		while (*q >= '0' && *q <= '9' && md < 9) {
-			m = m * 10 + (*q - '0');
-			q++;
-			md++;
-		}
-		if (md == 0 || *q != ']') continue;
-		if (m > 0) {
-			step = n;
-			total = m;
-		}
-		p = q;
-	}
-	int done = (strstr(text, "==> completed") != NULL ||
-	    strstr(text, "irisin-install exit 0") != NULL) ? 1 : 0;
-	*out_step = step;
-	*out_total = total;
-	*out_done = done;
-}
-
-static bool
-apple_auth_install_impl(struct ann_daemon_ctx *ctx, char *resp, size_t resp_cap)
-{
-	struct ann_jb_state jb;
-	bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
-	ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
-	if (ctx->boot_safemode || crash_sm) {
-		snprintf(resp, resp_cap, "ERR %d safemode_active\n", EPERM);
-		return true;
-	}
-	if (jb.layout != ANN_JB_ROOTLESS) {
-		snprintf(resp, resp_cap, "ERR %d unsupported_layout\n", EPERM);
-		return true;
-	}
-	if (!jb.jb_enabled || !jb.jb_linked || jb.jb_conflict) {
-		snprintf(resp, resp_cap, "ERR %d jb_not_enabled\n", EPERM);
-		return true;
-	}
-	if (ctx->ops.manage_packages == NULL) {
-		snprintf(resp, resp_cap, "ERR %d unsupported\n", ENOTSUP);
-		return true;
-	}
-	int rc = ctx->ops.manage_packages(ctx->ops.opaque, "install-apple-auth");
-	if (rc != 0) {
-		snprintf(resp, resp_cap, "ERR %d apple_auth_install_failed stage=%d\n", EIO, rc);
-		return true;
-	}
-	char version[80] = "";
-	int vrc = apple_auth_read_version(ctx, version, sizeof(version));
-	if (vrc != 0) {
-		snprintf(resp, resp_cap, "ERR %d version_missing\n", vrc);
-		return true;
-	}
-	ann_settingsd_sync_exec_inject(ctx);
-	snprintf(resp, resp_cap, "OK version=%s\n", version);
-	return true;
-}
-
-static bool
-apple_auth_remove_impl(struct ann_daemon_ctx *ctx, char *resp, size_t resp_cap)
-{
-	static const char *const labels[] = {
-		"com.annibale.appleauth.anisetted",
-		"com.annibale.appleauth.nacd",
-		"com.annibale.appleauth.fairplayd",
-	};
-	for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
-		ann_jbd_stop_label(&ctx->jbd, labels[i]);
-	}
-	if (ctx->ops.manage_packages == NULL) {
-		snprintf(resp, resp_cap, "ERR %d unsupported\n", ENOTSUP);
-		return true;
-	}
-	int rc = ctx->ops.manage_packages(ctx->ops.opaque, "remove-apple-auth");
-	if (rc != 0) {
-		snprintf(resp, resp_cap, "ERR %d apple_auth_remove_failed stage=%d\n", EIO, rc);
-		return true;
-	}
-	ann_settingsd_sync_exec_inject(ctx);
-	snprintf(resp, resp_cap, "OK\n");
-	return true;
-}
+static int apple_auth_read_version(const struct ann_daemon_ctx *ctx, char *out, size_t cap);
+static void jb_progress_read(const struct ann_daemon_ctx *ctx, long *out_step,
+    long *out_total, int *out_done);
+static bool apple_auth_install_impl(struct ann_daemon_ctx *ctx, char *resp, size_t resp_cap);
+static bool apple_auth_remove_impl(struct ann_daemon_ctx *ctx, char *resp, size_t resp_cap);
 
 /*
  * Returns true if the request was handled by an extended Post-v0.3.6 command.
@@ -774,6 +585,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			return true;
 		}
 		if (tripped) {
+			ann_jbd_stop_all(&ctx->jbd);
 			ann_settingsd_sync_exec_inject(ctx);
 			if (ctx->ops.notify_publish_u64 != NULL) {
 				(void)ctx->ops.notify_publish_u64(ctx->ops.opaque, ANN_SM_NOTIFY_TRIGGERED, 1ULL);
@@ -840,6 +652,10 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 		if (!strcmp(argv[0], "INSTALL_IRISIN_ROOTHIDE")) install = "irisin-roothide";
 		if (!strcmp(argv[0], "INSTALL_OWNGOAL")) {
 			int rc = ctx->ops.manage_packages ? ctx->ops.manage_packages(ctx->ops.opaque, "owngoal") : -1;
+			if (rc == 0) {
+				bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+				(void)ann_jbd_reconcile_owngoal(&ctx->jbd, &ctx->jb_paths, ctx->boot_safemode, crash_sm);
+			}
 			snprintf(resp, resp_cap, "%s", rc == 0 ? "OK installed=1\n" : "ERR 5 owngoal_failed\n");
 			return true;
 		}
@@ -895,14 +711,17 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 			return true;
 		}
 		bool crash_sm = ann_sm_read_active(ctx->sm_active_path, NULL);
+		struct ann_jb_state jb;
+		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
 		if (!v) {
 			ann_jbd_stop_all(&ctx->jbd);
 		} else {
+			if (!ctx->boot_safemode && !crash_sm) {
+				sync_irisin_if_present(ctx, &jb);
+			}
 			(void)ann_jbd_boot_start(&ctx->jbd, &ctx->jb_paths, ctx->boot_safemode, crash_sm, NULL);
 		}
 		ann_settingsd_sync_exec_inject(ctx);
-		struct ann_jb_state jb;
-		ann_jb_query_state(&ctx->jb_paths, ctx->boot_safemode, crash_sm, &jb);
 		snprintf(resp, resp_cap, "OK jb_enabled=%d jb_present=%d jb_linked=%d tweaks_enabled=%d\n",
 		    jb.jb_enabled ? 1 : 0, jb.jb_present ? 1 : 0,
 		    jb.jb_linked ? 1 : 0, jb.tweaks_enabled ? 1 : 0);
@@ -942,8 +761,7 @@ ann_settingsd_handle_ext_request(struct ann_daemon_ctx *ctx, int argc, char **ar
 	}
 
 	if (strcmp(argv[0], "WIPE_JB") == 0 && argc == 1) {
-		ann_jbd_stop_all(&ctx->jbd);
-		(void)unlink(ctx->jbd.allow_file);
+		ann_jbd_wipe_state(&ctx->jbd, &ctx->jb_paths);
 		int rc = disable_packages(ctx);
 		if (rc == 0 && (!ctx->ops.manage_packages || ctx->ops.manage_packages(ctx->ops.opaque, "remove") != 0)) {
 			snprintf(resp, resp_cap, "ERR %d package_remove_failed\n", EIO);

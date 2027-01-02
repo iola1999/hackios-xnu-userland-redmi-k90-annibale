@@ -22,6 +22,37 @@
 extern "C" {
 #endif
 
+/*
+ * Package managers, service control tools, SSH recovery daemons, and local
+ * Apple Account daemons are excluded even from universal (Filter-less) tweaks
+ * so a faulty tweak cannot break package removal or remote recovery.
+ */
+static inline bool
+ann_tweak_is_maintenance_process(const char *proc_name)
+{
+	if (proc_name == NULL || proc_name[0] == '\0') {
+		return true;
+	}
+	const char *slash = strrchr(proc_name, '/');
+	const char *name = (slash != NULL) ? (slash + 1) : proc_name;
+	static const char *const exact[] = {
+		"dpkg", "dpkg-deb", "dpkg-query", "dpkg-divert", "dpkg-maintscript-helper",
+		"dpkg-realpath", "dpkg-split", "dpkg-statoverride", "dpkg-trigger",
+		"apt", "apt-get", "apt-cache", "apt-config", "apt-key", "apt-mark",
+		"uicache", "sbreload", "ldrestart", "launchctl", "icli",
+		"sshd", "sshd-keygen-wrapper", "ssh-keygen",
+		"irisind", "irisin-install", "irisin-cli",
+		"ighostvtd", "ighostvtd-io", "ighostvtd-remote",
+		"filad", "xrashd", "inspectord",
+	};
+	for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+		if (strcmp(name, exact[i]) == 0) {
+			return true;
+		}
+	}
+	return strncmp(name, "idroid-", 7) == 0;
+}
+
 static inline bool
 ann_tweak_cfver_matches(double cf_ver, bool has_min, double min_ver,
     bool has_max, double max_ver)
@@ -148,6 +179,9 @@ ann_tweak_filter_match_plist(CFDictionaryRef plist, const char *exec_name,
     ann_tweak_has_class_fn has_class_fn, void *ctx)
 {
 	if (plist == NULL || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	if (exec_name != NULL && ann_tweak_is_maintenance_process(exec_name)) {
 		return false;
 	}
 	CFTypeRef filter_raw = CFDictionaryGetValue(plist, CFSTR("Filter"));

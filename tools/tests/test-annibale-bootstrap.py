@@ -17,7 +17,7 @@ def main():
         return 77
     env = dict(os.environ)
     env.setdefault('GOTOOLCHAIN', 'go1.25.5')
-    for name in ('ANNIBALE_BOOTSTRAP_INPUTS', 'ANNIBALE_IRISIN_INPUTS'):
+    for name in ('ANNIBALE_BOOTSTRAP_INPUTS', 'ANNIBALE_IRISIN_INPUTS', 'ANNIBALE_APPLEAUTH_INPUTS'):
         if env.get(name):
             env[name] = str(Path(env[name]).resolve(strict=True))
     subprocess.run(['go', 'test', '-mod=readonly', '-count=1', '-v', './...'], cwd=SOURCE, env=env, check=True)

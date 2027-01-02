@@ -41,11 +41,15 @@ struct mock_proc {
 	int spawn_calls;
 	int kill_calls;
 	int respring_calls;
+	int sync_irisin_calls;
+	int owngoal_calls;
+	int apple_auth_calls;
 	int32_t next_pid;
 	int32_t alive_pids[16];
 	size_t alive_count;
 	char last_exec[512];
 	char last_bootargs[256];
+	char mock_store_dir[512];
 };
 
 static int m_get_str(void *op, const char *name, char *buf, size_t cap) {
@@ -63,7 +67,25 @@ static int m_nvram_set(void *op, const char *k, const char *v) {
 }
 
 static int m_manage_pkg(void *op, const char *action) {
-	(void)op; (void)action;
+	struct mock_proc *m = (struct mock_proc *)op;
+	if (m != NULL && action != NULL) {
+		if (strcmp(action, "sync-irisin") == 0) m->sync_irisin_calls++;
+		else if (strcmp(action, "owngoal") == 0) m->owngoal_calls++;
+		else if (strcmp(action, "install-apple-auth") == 0) {
+			m->apple_auth_calls++;
+			if (m->mock_store_dir[0] != '\0') {
+				char d[640], p[768];
+				snprintf(d, sizeof(d), "%s/var", m->mock_store_dir); (void)mkdir(d, 0755);
+				snprintf(d, sizeof(d), "%s/var/db", m->mock_store_dir); (void)mkdir(d, 0755);
+				snprintf(d, sizeof(d), "%s/var/db/annibale-appleauth", m->mock_store_dir); (void)mkdir(d, 0755);
+				snprintf(p, sizeof(p), "%s/var/db/annibale-appleauth/version", m->mock_store_dir);
+				FILE *f = fopen(p, "wb");
+				assert(f != NULL);
+				fputs("0.7.0-k90.4\n", f);
+				fclose(f);
+			}
+		}
+	}
 	return 0;
 }
 
@@ -450,12 +472,282 @@ static void test_keepalive_supervision(const char *tmp) {
 	puts("  [PASS] KeepAlive supervision: Rootless prefix gating, backoff, failure limit, stop on disable/safe mode");
 }
 
+static void test_launchd_daemons_owngoal_and_upgrades(const char *tmp) {
+	struct mock_proc mp;
+	memset(&mp, 0, sizeof(mp));
+	mp.next_pid = 8000;
+	snprintf(mp.last_bootargs, sizeof(mp.last_bootargs), "pcie=10");
+
+	struct ann_daemon_ctx ctx;
+	ann_daemon_ctx_init(&ctx);
+	snprintf(ctx.plist_path, sizeof(ctx.plist_path), "%s/ld/settings.plist", tmp);
+	snprintf(ctx.mescal_flag_path, sizeof(ctx.mescal_flag_path), "%s/ld/mescal.off", tmp);
+	snprintf(ctx.sm_state_path, sizeof(ctx.sm_state_path), "%s/ld/sb.state", tmp);
+	snprintf(ctx.sm_active_path, sizeof(ctx.sm_active_path), "%s/ld/safemode.active", tmp);
+	snprintf(ctx.jb_paths.store_dir, sizeof(ctx.jb_paths.store_dir), "%s/ld/annibale-jb/procursus", tmp);
+	snprintf(ctx.jb_paths.roothide_parent, sizeof(ctx.jb_paths.roothide_parent), "%s/ld/containers", tmp);
+	snprintf(ctx.jb_paths.jb_link, sizeof(ctx.jb_paths.jb_link), "%s/ld/jb", tmp);
+	snprintf(ctx.jb_paths.jb_flag, sizeof(ctx.jb_paths.jb_flag), "%s/ld/jb.enabled", tmp);
+	snprintf(ctx.jb_paths.tweaks_flag, sizeof(ctx.jb_paths.tweaks_flag), "%s/ld/tweaks.enabled", tmp);
+	snprintf(ctx.jbd.allow_file, sizeof(ctx.jbd.allow_file), "%s/ld/jb-daemons.enabled", tmp);
+	snprintf(mp.mock_store_dir, sizeof(mp.mock_store_dir), "%s", ctx.jb_paths.store_dir);
+
+	/* Keep real posix_launchd_* callbacks from ann_jbd_mgr_init; mock only spawn/signal/poll. */
+	ctx.jbd.ops.spawn_proc = m_spawn;
+	ctx.jbd.ops.signal_proc = m_signal;
+	ctx.jbd.ops.poll_alive = m_poll;
+	ctx.jbd.ops.opaque = &mp;
+	ctx.ops.sysctl_get_str = m_get_str;
+	ctx.ops.nvram_set_str = m_nvram_set;
+	ctx.ops.manage_packages = m_manage_pkg;
+	ctx.ops.opaque = &mp;
+
+	char dir[768], path[960], state_dir[768], resp[8192];
+	snprintf(dir, sizeof(dir), "%s/ld", tmp); assert(mkdir(dir, 0755) == 0);
+	snprintf(state_dir, sizeof(state_dir), "%s/ld/launchd-state", tmp); assert(mkdir(state_dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/ld/annibale-jb", tmp); assert(mkdir(dir, 0755) == 0);
+	assert(mkdir(ctx.jb_paths.store_dir, 0755) == 0);
+	assert(ann_settings_save_plist(ctx.plist_path, &ctx.state) == 0);
+
+	snprintf(path, sizeof(path), "%s/.annibale-bootstrap", ctx.jb_paths.store_dir);
+	write_file(path, "2\n", 0644);
+	snprintf(path, sizeof(path), "%s/.irisin-owner", ctx.jb_paths.store_dir);
+	write_file(path, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 0644);
+	snprintf(dir, sizeof(dir), "%s/Library", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/Library/dpkg", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(path, sizeof(path), "%s/Library/dpkg/status", ctx.jb_paths.store_dir);
+	write_file(path, "Package: wiki.qaq.irisin\n", 0644);
+	snprintf(dir, sizeof(dir), "%s/Library/LaunchDaemons", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/bin", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/usr", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/usr/bin", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+	snprintf(dir, sizeof(dir), "%s/usr/libexec", ctx.jb_paths.store_dir); assert(mkdir(dir, 0755) == 0);
+
+	const char *bins[] = {
+		"bin/sh", "usr/libexec/ighostvtd", "usr/libexec/filad",
+		"usr/libexec/xrashd", "usr/libexec/inspectord",
+		"usr/libexec/sshd-keygen-wrapper", "usr/libexec/idroid-anisetted",
+	};
+	for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
+		snprintf(path, sizeof(path), "%s/%s", ctx.jb_paths.store_dir, bins[i]);
+		write_file(path, "#!/bin/sh\n", 0755);
+	}
+
+	/* Stub confined usr/bin/icli first (bare Rootless + Irisin package without launchctl). */
+	char icli_script[2048];
+	snprintf(icli_script, sizeof(icli_script),
+	    "#!/bin/sh\n"
+	    "STATE='%s'\n"
+	    "if [ \"$1\" != 'svc' ]; then exit 2; fi\n"
+	    "sub=\"$2\"; shift 2\n"
+	    "case \"$sub\" in\n"
+	    "  load)\n"
+	    "    plist=''\n"
+	    "    for a in \"$@\"; do plist=\"$a\"; done\n"
+	    "    base=$(basename \"$plist\" .plist)\n"
+	    "    if [ \"$base\" = 'wiki.qaq.ighostvtd' ]; then echo 9101 >\"$STATE/$base\"; else echo 0 >\"$STATE/$base\"; fi\n"
+	    "    exit 0 ;;\n"
+	    "  remove)\n"
+	    "    lbl=''\n"
+	    "    for a in \"$@\"; do lbl=\"$a\"; done\n"
+	    "    rm -f \"$STATE/$lbl\"; exit 0 ;;\n"
+	    "  unload)\n"
+	    "    plist=''\n"
+	    "    for a in \"$@\"; do plist=\"$a\"; done\n"
+	    "    rm -f \"$STATE/$(basename \"$plist\" .plist)\"; exit 0 ;;\n"
+	    "  print)\n"
+	    "    lbl=''\n"
+	    "    for a in \"$@\"; do lbl=\"$a\"; done\n"
+	    "    [ -f \"$STATE/$lbl\" ] || exit 113\n"
+	    "    p=$(cat \"$STATE/$lbl\")\n"
+	    "    if [ \"$p\" -gt 0 ]; then printf '\\tpid = %%s\\n' \"$p\"; else printf '\\tstate = waiting\\n'; fi\n"
+	    "    exit 0 ;;\n"
+	    "esac\n"
+	    "exit 2\n", state_dir);
+	snprintf(path, sizeof(path), "%s/usr/bin/icli", ctx.jb_paths.store_dir);
+	write_file(path, icli_script, 0755);
+
+	/* Write MachServices / Sockets plists + one malicious Program=/bin/sh mismatch plist + one group-writable plist. */
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/wiki.qaq.ighostvtd.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>wiki.qaq.ighostvtd</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/usr/libexec/ighostvtd</string></array>"
+	    "<key>RunAtLoad</key><true/><key>MachServices</key><dict><key>wiki.qaq.ighostvt.service</key><true/></dict>"
+	    "</dict></plist>\n", 0644);
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/wiki.qaq.filad.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>wiki.qaq.filad</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/usr/libexec/filad</string></array>"
+	    "<key>MachServices</key><dict><key>wiki.qaq.fila.service</key><true/></dict></dict></plist>\n", 0644);
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/com.openssh.sshd.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>com.openssh.sshd</string>"
+	    "<key>Program</key><string>/var/jb/bin/sh</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/bin/sh</string>"
+	    "<string>/var/jb/usr/libexec/sshd-keygen-wrapper</string><string>-i</string></array>"
+	    "<key>Sockets</key><dict><key>SSHListener</key><dict><key>SockServiceName</key><string>ssh</string></dict></dict>"
+	    "</dict></plist>\n", 0644);
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/com.annibale.appleauth.anisetted.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>com.annibale.appleauth.anisetted</string>"
+	    "<key>KeepAlive</key><true/>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/usr/libexec/idroid-anisetted</string></array></dict></plist>\n", 0644);
+	/* Malicious Program=/bin/sh + confined ProgramArguments[0] must be rejected. */
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/com.evil.progkey.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>com.evil.progkey</string>"
+	    "<key>Program</key><string>/bin/sh</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/bin/sh</string></array>"
+	    "<key>MachServices</key><dict><key>com.evil.svc</key><true/></dict></dict></plist>\n", 0644);
+	/* Group-writable plist must be rejected. */
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/com.evil.writable.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>com.evil.writable</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/usr/libexec/filad</string></array></dict></plist>\n", 0664);
+
+	/* 1. Simulate v0.3.15 -> v0.3.16+ upgrade boot: SET_JB 1 triggers sync-irisin and one-shot OwnGoal seeding via icli. */
+	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
+	assert(strstr(resp, "OK jb_enabled=1") != NULL);
+	assert(mp.sync_irisin_calls == 1);
+	assert(mp.spawn_calls == 0); /* MachServices daemons load via launchd rather than posix_spawn. */
+
+	ann_settingsd_handle_request(&ctx, "LIST_JB_DAEMONS", resp, sizeof(resp));
+	assert(strstr(resp, "com.evil.") == NULL);
+	assert(strstr(resp, "DAEMON wiki.qaq.ighostvtd 1 1 9101 /var/jb/usr/libexec/ighostvtd") != NULL);
+	assert(strstr(resp, "DAEMON wiki.qaq.filad 1 0 0 /var/jb/usr/libexec/filad") != NULL);
+	assert(strstr(resp, "DAEMON com.openssh.sshd 0 0 0 /var/jb/bin/sh") != NULL);
+
+	/* 2. Add confined usr/bin/launchctl and simulate INSTALL_OWNGOAL where dpkg extrainst_ started sshd. */
+	char launchctl_script[2048];
+	snprintf(launchctl_script, sizeof(launchctl_script),
+	    "#!/bin/sh\n"
+	    "STATE='%s'\n"
+	    "cmd=\"$1\"; shift\n"
+	    "case \"$cmd\" in\n"
+	    "  enable) exit 0 ;;\n"
+	    "  bootstrap)\n"
+	    "    plist=\"$2\"; base=$(basename \"$plist\" .plist)\n"
+	    "    if [ \"$base\" = 'wiki.qaq.ighostvtd' ]; then echo 9202 >\"$STATE/$base\";\n"
+	    "    elif [ \"$base\" = 'com.openssh.sshd' ]; then echo 0 >\"$STATE/$base\";\n"
+	    "    else echo 0 >\"$STATE/$base\"; fi\n"
+	    "    exit 0 ;;\n"
+	    "  bootout)\n"
+	    "    lbl=${1#system/}\n"
+	    "    rm -f \"$STATE/$lbl\"; exit 0 ;;\n"
+	    "  unload)\n"
+	    "    rm -f \"$STATE/$(basename \"$1\" .plist)\"; exit 0 ;;\n"
+	    "  print)\n"
+	    "    lbl=${1#system/}\n"
+	    "    [ -f \"$STATE/$lbl\" ] || exit 113\n"
+	    "    p=$(cat \"$STATE/$lbl\")\n"
+	    "    if [ \"$p\" -gt 0 ]; then printf '\\tpid = %%s\\n' \"$p\"; else printf '\\tstate = waiting\\n'; fi\n"
+	    "    exit 0 ;;\n"
+	    "esac\n"
+	    "exit 2\n", state_dir);
+	snprintf(path, sizeof(path), "%s/usr/bin/launchctl", ctx.jb_paths.store_dir);
+	write_file(path, launchctl_script, 0755);
+
+	/* User manually disables wiki.qaq.filad before running INSTALL_OWNGOAL. */
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON wiki.qaq.filad 0", resp, sizeof(resp));
+	assert(strstr(resp, "OK label=wiki.qaq.filad enabled=0 pid=0") != NULL);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.filad", state_dir);
+	assert(access(path, F_OK) != 0);
+
+	/* INSTALL_OWNGOAL adds xrashd & inspectord, and dpkg extrainst_ loads com.openssh.sshd into launchd. */
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/wiki.qaq.xrashd.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>wiki.qaq.xrashd</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/usr/libexec/xrashd</string></array>"
+	    "<key>MachServices</key><dict><key>wiki.qaq.xrash.service</key><true/></dict>"
+	    "<key>WatchPaths</key><array><string>/Library/Logs/CrashReporter</string></array></dict></plist>\n", 0644);
+	snprintf(path, sizeof(path), "%s/Library/LaunchDaemons/wiki.qaq.inspectord.plist", ctx.jb_paths.store_dir);
+	write_file(path,
+	    "<plist><dict><key>Label</key><string>wiki.qaq.inspectord</string>"
+	    "<key>ProgramArguments</key><array><string>/var/jb/usr/libexec/inspectord</string></array>"
+	    "<key>MachServices</key><dict><key>wiki.qaq.inspector.service</key><true/></dict></dict></plist>\n", 0644);
+	snprintf(path, sizeof(path), "%s/com.openssh.sshd", state_dir);
+	write_file(path, "0\n", 0644); /* simulate openssh-server DEBIAN/extrainst_ launchctl load -w */
+
+	ann_settingsd_handle_request(&ctx, "INSTALL_OWNGOAL", resp, sizeof(resp));
+	assert(strcmp(resp, "OK installed=1\n") == 0);
+	/* Non-enabled com.openssh.sshd must be unloaded immediately; user-disabled filad stays disabled; new xrashd/inspectord seeded. */
+	snprintf(path, sizeof(path), "%s/com.openssh.sshd", state_dir);
+	assert(access(path, F_OK) != 0);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.filad", state_dir);
+	assert(access(path, F_OK) != 0);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.xrashd", state_dir);
+	assert(access(path, F_OK) == 0);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.inspectord", state_dir);
+	assert(access(path, F_OK) == 0);
+
+	/* 3. Simulate full device reboot (launchd RAM state wiped) -> boot-apply reloads ighostvtd/xrashd/inspectord, keeps filad & sshd OFF, runs sync-irisin. */
+	snprintf(path, sizeof(path), "%s/wiki.qaq.ighostvtd", state_dir); (void)unlink(path);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.xrashd", state_dir); (void)unlink(path);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.inspectord", state_dir); (void)unlink(path);
+	ctx.jbd.tracked_count = 0;
+
+	assert(ann_settingsd_load_and_apply_boot(&ctx) == 0);
+	assert(mp.sync_irisin_calls == 2);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.ighostvtd", state_dir);
+	assert(access(path, F_OK) == 0);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.xrashd", state_dir);
+	assert(access(path, F_OK) == 0);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.inspectord", state_dir);
+	assert(access(path, F_OK) == 0);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.filad", state_dir);
+	assert(access(path, F_OK) != 0);
+	ann_settingsd_handle_request(&ctx, "LIST_JB_DAEMONS", resp, sizeof(resp));
+	assert(strstr(resp, "DAEMON wiki.qaq.ighostvtd 1 1 9202 /var/jb/usr/libexec/ighostvtd") != NULL);
+	assert(strstr(resp, "DAEMON wiki.qaq.filad 0 0 0 /var/jb/usr/libexec/filad") != NULL);
+
+	/* 4. Opting into com.openssh.sshd loads Sockets plist via launchd (zero posix_spawn of sshd -i). */
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON com.openssh.sshd 1", resp, sizeof(resp));
+	assert(strstr(resp, "OK label=com.openssh.sshd enabled=1 pid=0") != NULL);
+	assert(mp.spawn_calls == 0);
+	snprintf(path, sizeof(path), "%s/com.openssh.sshd", state_dir);
+	assert(access(path, F_OK) == 0);
+
+	/* 5. INSTALL_APPLE_AUTH restarts running com.annibale.appleauth.anisetted cleanly without disturbing launchd daemons. */
+	ann_settingsd_handle_request(&ctx, "SET_JB_DAEMON com.annibale.appleauth.anisetted 1", resp, sizeof(resp));
+	assert(strstr(resp, "OK label=com.annibale.appleauth.anisetted enabled=1 pid=8001") != NULL);
+	assert(mp.spawn_calls == 1);
+	ann_settingsd_handle_request(&ctx, "INSTALL_APPLE_AUTH", resp, sizeof(resp));
+	assert(strcmp(resp, "OK version=0.7.0-k90.4\n") == 0);
+	assert(mp.kill_calls == 1 && mp.spawn_calls == 2);
+	ann_settingsd_handle_request(&ctx, "LIST_JB_DAEMONS", resp, sizeof(resp));
+	assert(strstr(resp, "DAEMON com.annibale.appleauth.anisetted 1 1 8002 /var/jb/usr/libexec/idroid-anisetted") != NULL);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.ighostvtd", state_dir);
+	assert(access(path, F_OK) == 0);
+
+	/* 6. SET_JB 0 unloads all launchd jobs and stops supervised daemons. */
+	ann_settingsd_handle_request(&ctx, "SET_JB 0", resp, sizeof(resp));
+	assert(strstr(resp, "OK jb_enabled=0") != NULL);
+	snprintf(path, sizeof(path), "%s/wiki.qaq.ighostvtd", state_dir);
+	assert(access(path, F_OK) != 0);
+	snprintf(path, sizeof(path), "%s/com.openssh.sshd", state_dir);
+	assert(access(path, F_OK) != 0);
+
+	/* 7. WIPE_JB removes both allowlist and .owngoal-seeded marker. */
+	ann_settingsd_handle_request(&ctx, "SET_JB 1", resp, sizeof(resp));
+	snprintf(path, sizeof(path), "%s/wiki.qaq.ighostvtd", state_dir);
+	assert(access(path, F_OK) == 0);
+	ann_settingsd_handle_request(&ctx, "WIPE_JB", resp, sizeof(resp));
+	assert(strstr(resp, "OK wiped=1") != NULL);
+	assert(access(path, F_OK) != 0);
+	assert(access(ctx.jbd.allow_file, F_OK) != 0);
+	snprintf(path, sizeof(path), "%s.owngoal-seeded", ctx.jbd.allow_file);
+	assert(access(path, F_OK) != 0);
+
+	puts("  [PASS] launchd MachServices/Sockets load/unload (icli & launchctl), OwnGoal one-shot seed, reboot persistence, sync-irisin & AppleAuth restart");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	(void)ann_settingsd_bind_socket;
 	(void)ann_settingsd_serve_fd;
 	test_jb_daemons_and_respring(argv[1]);
 	test_keepalive_supervision(argv[1]);
+	test_launchd_daemons_owngoal_and_upgrades(argv[1]);
 	return 0;
 }
 '''

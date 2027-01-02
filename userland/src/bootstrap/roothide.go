@@ -174,12 +174,35 @@ func ensureRootHideLinks(root *os.Root) error {
 	return nil
 }
 
+func cleanIrisinBundleRootHideLinks(root *os.Root) error {
+	st, err := root.Lstat("Applications/irisin.app")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return errors.New("invalid Irisin bundle directory")
+	}
+	return fs.WalkDir(root.FS(), "Applications/irisin.app", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Name() == ".jbroot" && d.Type()&fs.ModeSymlink != 0 {
+			return root.Remove(p)
+		}
+		return nil
+	})
+}
+
 func ensureRootHideMachOLinks(root *os.Root) {
 	skipped := map[string]bool{
-		"usr/share":      true,
-		"usr/include":    true,
-		"Library/dpkg":   true,
-		"Library/Caches": true,
+		"usr/share":               true,
+		"usr/include":             true,
+		"Library/dpkg":            true,
+		"Library/Caches":          true,
+		"Applications/irisin.app": true,
 	}
 	checked := map[string]bool{}
 	for _, top := range []string{"bin", "sbin", "usr", "Library", "Applications"} {
@@ -353,6 +376,9 @@ func ensureRootHideBase(root *os.Root, rootPath string, run func(string, ...stri
 }
 
 func repairRootHide(root *os.Root, rootPath string, run func(string, ...string) ([]byte, error)) error {
+	if err := cleanIrisinBundleRootHideLinks(root); err != nil {
+		return err
+	}
 	if err := ensureRootHideLinks(root); err != nil {
 		return err
 	}

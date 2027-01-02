@@ -139,6 +139,31 @@ static void test_exec_inject_builder_and_budget(void) {
 	assert(strstr(cond_out, "securityd") == NULL && strstr(cond_out, "lsd") == NULL);
 	assert(strstr(cond_out, "containermanagerd") == NULL);
 
+	/* Maintenance binaries (dpkg, apt, uicache, launchctl, icli, sshd, irisind, idroid-*) stay denied. */
+	const char *maint[] = {
+		"dpkg", "dpkg-deb", "apt", "apt-get", "uicache", "launchctl", "icli",
+		"sshd", "sshd-keygen-wrapper", "irisind", "irisin-install", "irisin-cli",
+		"ighostvtd", "filad", "xrashd", "inspectord",
+		"idroid-anisetted", "idroid-nacd", "idroid-fairplayd",
+	};
+	for (size_t i = 0; i < sizeof(maint) / sizeof(maint[0]); i++) {
+		assert(ann_tweak_is_maintenance_process(maint[i]));
+		assert(ann_exec_inject_target_denied(maint[i]));
+	}
+	assert(ann_tweak_is_maintenance_process("/var/jb/usr/bin/dpkg"));
+	assert(ann_tweak_is_maintenance_process("/var/jb/usr/libexec/idroid-anisetted"));
+	assert(ann_tweak_is_maintenance_process(NULL));
+	assert(ann_tweak_is_maintenance_process(""));
+	assert(!ann_tweak_is_maintenance_process("SpringBoard"));
+	assert(!ann_tweak_is_maintenance_process("Sileo"));
+	assert(!ann_tweak_is_maintenance_process("iGhostVT"));
+	assert(!ann_tweak_is_maintenance_process("akd"));
+
+	char maint_out[4096];
+	assert(ann_exec_inject_build(base, ANN_TWEAKS_DYLIB_PATH, maint,
+	    sizeof(maint) / sizeof(maint[0]), maint_out, sizeof(maint_out), &emitted) == 0);
+	assert(emitted == 0 && strcmp(maint_out, base) == 0);
+
 	/* Re-running build is idempotent (strips prior tweaks clause first). */
 	char out2[4096];
 	const char *targets2[] = { "Weather" };
@@ -262,10 +287,24 @@ static void test_cf_plists_and_scanner(const char *tmp) {
 	    2500.0, mock_has_class, NULL));
 	CFRelease(pl);
 
-	/* 5. No Filter key -> universal tweak. */
+	/* 5. No Filter key -> universal tweak matches ordinary apps and skips maintenance binaries. */
 	snprintf(p, sizeof(p), "%s/filter_none.plist", tmp);
 	pl = load_plist_dict(p);
 	assert(ann_tweak_filter_match_plist(pl, "SpringBoard", "com.apple.springboard",
+	    2500.0, mock_has_class, NULL));
+	assert(ann_tweak_filter_match_plist(pl, "iGhostVT", "wiki.qaq.ighostvt",
+	    2500.0, mock_has_class, NULL));
+	assert(!ann_tweak_filter_match_plist(pl, "dpkg", NULL,
+	    2500.0, mock_has_class, NULL));
+	assert(!ann_tweak_filter_match_plist(pl, "apt-get", NULL,
+	    2500.0, mock_has_class, NULL));
+	assert(!ann_tweak_filter_match_plist(pl, "uicache", NULL,
+	    2500.0, mock_has_class, NULL));
+	assert(!ann_tweak_filter_match_plist(pl, "sshd", NULL,
+	    2500.0, mock_has_class, NULL));
+	assert(!ann_tweak_filter_match_plist(pl, "irisind", NULL,
+	    2500.0, mock_has_class, NULL));
+	assert(!ann_tweak_filter_match_plist(pl, "idroid-anisetted", NULL,
 	    2500.0, mock_has_class, NULL));
 	CFRelease(pl);
 
@@ -485,15 +524,20 @@ def verify_arm64e_links(tmpdir: Path) -> None:
             "-miphoneos-version-min=26.0", "-Wall", "-Wextra", "-Werror",
             f"-I{APPS}", f"-I{INJECT}"]
 
-    tweaks_out = tmpdir / "libannibale-tweaks.dylib"
+    tweaks_obj = tmpdir / "tweaks-obj"
+    tweaks_obj.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        [*base, "-dynamiclib", "-O1", "-DANN_SAFEMODE_MINIMAL=1",
-         "-install_name", "/annibale/lib/libannibale-tweaks.dylib",
-         str(INJECT / "inject_tweaks.c"), str(APPS / "annibale_safemode.c"),
-         "-framework", "CoreFoundation", "-lobjc", "-o", str(tweaks_out)],
-        check=True,
+        [sys.executable, str(ROOT / "userland/compile_targets.py"),
+         "--obj-dir", str(tweaks_obj), "--target", "libannibale-tweaks.dylib", "--force"],
+        check=True, cwd=ROOT,
     )
-    print(f"  [PASS] real iPhoneOS arm64e link: libannibale-tweaks.dylib ({tweaks_out.stat().st_size} B), 0 warnings")
+    tweaks_out = tweaks_obj / "libannibale-tweaks.dylib"
+    archs = subprocess.check_output(
+        ["/usr/bin/xcrun", "lipo", "-archs", str(tweaks_out)], text=True
+    ).split()
+    assert set(archs) == {"arm64", "arm64e"}, f"expected arm64+arm64e slices, got {archs}"
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(tweaks_out)], check=True)
+    print(f"  [PASS] real iPhoneOS arm64+arm64e fat link: libannibale-tweaks.dylib ({tweaks_out.stat().st_size} B, slices={archs}), 0 warnings")
 
     sb26_out = tmpdir / "libannibale-sb26.dylib"
     subprocess.run(
