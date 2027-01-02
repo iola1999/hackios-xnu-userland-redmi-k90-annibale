@@ -342,6 +342,8 @@ def main() -> None:
     text = TEX_INC.read_text()
     funcs = "\n".join(cut_func(text, m) for m in (
         "static bool\nmirror_read(",
+        "static bool\nsource_read_safe(",
+        "static bool\nsource_write_safe(",
         "static void\nbuffer_mirror_pull(",
         "void\nrwa_buffer_set_mirror(",
         "static char *\nbuffer_texture_bytes(",
