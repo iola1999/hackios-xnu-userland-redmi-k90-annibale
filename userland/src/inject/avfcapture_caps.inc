@@ -138,33 +138,38 @@ annibale_avf_align_int_dict(CFTypeRef dict_obj, bool is_mutable, bool has_hw_hev
 }
 
 /*
- * Clear unsupported V57 MultiCam / Front-Rear Simultaneous Video (FRSV) boolean entries in
- * AVGestalt's mutable boolean dictionary so CameraUI creates a standard AVCaptureSession
- * (which accepts AVCaptureSessionPresetHigh / 1920x1080) matching K90's single-active-camera
- * driver. Returns the number of keys updated, or -1 if validation failed.
+ * Clear unsupported V57 4-mic FOA Spatial Audio capture (AVGQX3DWIDHL6QYY3OCER3G5UEM2QU,
+ * queried by VoiceMemos RCSpatialAudioCaptureAvailable and CameraUI) unconditionally, and
+ * clear MultiCam / Front-Rear Simultaneous Video (FRSV) boolean entries when no hardware
+ * HEVC encoder is present so CameraUI creates a standard AVCaptureSession matching K90's
+ * single-active-camera driver. Returns the number of keys updated, or -1 if validation failed.
  */
 static int
 annibale_avf_align_bool_dict(CFTypeRef dict_obj, bool is_mutable, bool has_hw_hevc)
 {
-	if (has_hw_hevc) {
-		return 0;
-	}
 	if (dict_obj == NULL || !is_mutable || CFGetTypeID(dict_obj) != CFDictionaryGetTypeID()) {
 		return -1;
 	}
 	CFMutableDictionaryRef dict = (CFMutableDictionaryRef)dict_obj;
-	const CFStringRef kMultiCamKeys[] = {
-		CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ"),
-		CFSTR("AVGQCaptureSessionSupportsMultiCamCapture"),
-	};
 	int updated = 0;
-	for (size_t i = 0; i < sizeof(kMultiCamKeys) / sizeof(kMultiCamKeys[0]); i++) {
-		if (CFDictionaryGetValue(dict, kMultiCamKeys[i]) != NULL) {
-			CFDictionarySetValue(dict, kMultiCamKeys[i], kCFBooleanFalse);
-			updated++;
+	CFStringRef const spatial_key = CFSTR("AVGQX3DWIDHL6QYY3OCER3G5UEM2QU");
+	if (CFDictionaryGetValue(dict, spatial_key) != NULL) {
+		CFDictionarySetValue(dict, spatial_key, kCFBooleanFalse);
+		updated++;
+	}
+	if (!has_hw_hevc) {
+		const CFStringRef kMultiCamKeys[] = {
+			CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ"),
+			CFSTR("AVGQCaptureSessionSupportsMultiCamCapture"),
+		};
+		for (size_t i = 0; i < sizeof(kMultiCamKeys) / sizeof(kMultiCamKeys[0]); i++) {
+			if (CFDictionaryGetValue(dict, kMultiCamKeys[i]) != NULL) {
+				CFDictionarySetValue(dict, kMultiCamKeys[i], kCFBooleanFalse);
+				updated++;
+			}
 		}
 	}
-	return updated > 0 ? updated : -1;
+	return updated > 0 ? updated : (has_hw_hevc ? 0 : -1);
 }
 
 #ifndef ANNIBALE_AVFCAPTURE_CAPS_HOST_TEST
@@ -209,47 +214,53 @@ annibale_avf_probe_vt_encoders(bool *has_hw_hevc_out, bool *has_iris_avc_out)
 static void
 annibale_align_avfcapture_caps(void)
 {
+	const char *prog = getprogname();
+	bool is_voice_memos = prog != NULL && strcmp(prog, "VoiceMemos") == 0;
 	void *avf = dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture",
-	    RTLD_LAZY | RTLD_NOLOAD);
+	    is_voice_memos ? RTLD_LAZY : (RTLD_LAZY | RTLD_NOLOAD));
 	if (avf == NULL) {
 		return;
 	}
 	bool has_hw_hevc = false;
 	bool has_iris_avc = false;
 	annibale_avf_probe_vt_encoders(&has_hw_hevc, &has_iris_avc);
-	if (has_hw_hevc) {
-		return;
-	}
 	typedef int64_t (*get_int_fn)(CFStringRef);
 	typedef bool (*get_bool_fn)(CFStringRef);
 	typedef const char *(*cls_name_fn)(const void *);
 	void *raw_get_int = dlsym(avf, "AVGestaltGetIntegerAnswer");
 	void *raw_get_bool = dlsym(avf, "AVGestaltGetBoolAnswer");
 	cls_name_fn get_cls_name = (cls_name_fn)dlsym(RTLD_DEFAULT, "object_getClassName");
-	if (raw_get_int == NULL || get_cls_name == NULL) {
+	if (get_cls_name == NULL || (raw_get_int == NULL && raw_get_bool == NULL)) {
 		return;
 	}
-	get_int_fn get_int = (get_int_fn)raw_get_int;
-	/* Trigger AVGestalt's dispatch_once so gAVGQIntDict and gAVGQBoolDict are populated cleanly. */
-	int64_t before_hdr10 = get_int(CFSTR("AVGQCameraHDR10BitVideoCaptureMaxFPS"));
-	uintptr_t pc = ANN_AVF_STRIP_FN(raw_get_int);
-	uintptr_t slot = annibale_avf_decode_dict_slot((const uint32_t *)pc, 16u, pc);
-	if (slot == 0u) {
-		iris_plugin_log("iris_vt: AVGestaltGetIntegerAnswer layout mismatch; leaving AVGestalt unchanged\n");
-		return;
+	int int_updated = 0;
+	int64_t before_hdr10 = -1;
+	int64_t after_hdr10 = -1;
+	if (!has_hw_hevc && raw_get_int != NULL) {
+		get_int_fn get_int = (get_int_fn)raw_get_int;
+		/* Trigger AVGestalt's dispatch_once so gAVGQIntDict and gAVGQBoolDict are populated cleanly. */
+		before_hdr10 = get_int(CFSTR("AVGQCameraHDR10BitVideoCaptureMaxFPS"));
+		uintptr_t pc = ANN_AVF_STRIP_FN(raw_get_int);
+		uintptr_t slot = annibale_avf_decode_dict_slot((const uint32_t *)pc, 16u, pc);
+		if (slot == 0u) {
+			iris_plugin_log("iris_vt: AVGestaltGetIntegerAnswer layout mismatch; leaving int caps unchanged\n");
+		} else {
+			CFTypeRef dict_obj = *(CFTypeRef *)slot;
+			bool is_mut = dict_obj != NULL && annibale_avf_dict_is_mutable_class_name(get_cls_name(dict_obj));
+			int_updated = annibale_avf_align_int_dict(dict_obj, is_mut, has_hw_hevc, has_iris_avc);
+			after_hdr10 = get_int(CFSTR("AVGQCameraHDR10BitVideoCaptureMaxFPS"));
+		}
 	}
-	CFTypeRef dict_obj = *(CFTypeRef *)slot;
-	bool is_mut = dict_obj != NULL && annibale_avf_dict_is_mutable_class_name(get_cls_name(dict_obj));
-	int int_updated = annibale_avf_align_int_dict(dict_obj, is_mut, has_hw_hevc, has_iris_avc);
-	int64_t after_hdr10 = get_int(CFSTR("AVGQCameraHDR10BitVideoCaptureMaxFPS"));
 
 	int bool_updated = -1;
-	int before_frsv = -1;
-	int after_frsv = -1;
+	int before_frsv = -1, after_frsv = -1;
+	int before_spatial = -1, after_spatial = -1;
 	if (raw_get_bool != NULL) {
 		get_bool_fn get_bool = (get_bool_fn)raw_get_bool;
 		CFStringRef const frsv_key = CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ");
+		CFStringRef const spatial_key = CFSTR("AVGQX3DWIDHL6QYY3OCER3G5UEM2QU");
 		before_frsv = get_bool(frsv_key) ? 1 : 0;
+		before_spatial = get_bool(spatial_key) ? 1 : 0;
 		uintptr_t bpc = ANN_AVF_STRIP_FN(raw_get_bool);
 		uintptr_t bslot = annibale_avf_decode_dict_slot((const uint32_t *)bpc, 16u, bpc);
 		if (bslot != 0u) {
@@ -258,13 +269,14 @@ annibale_align_avfcapture_caps(void)
 			    annibale_avf_dict_is_mutable_class_name(get_cls_name(bdict_obj));
 			bool_updated = annibale_avf_align_bool_dict(bdict_obj, bmut, has_hw_hevc);
 			after_frsv = get_bool(frsv_key) ? 1 : 0;
+			after_spatial = get_bool(spatial_key) ? 1 : 0;
 		} else {
 			iris_plugin_log("iris_vt: AVGestaltGetBoolAnswer layout mismatch; leaving bool caps unchanged\n");
 		}
 	}
-	iris_plugin_log("iris_vt: aligned AVGestalt video caps (int=%d bool=%d hdr10=%lld->%lld frsv=%d->%d iris_avc=%d)\n",
+	iris_plugin_log("iris_vt: aligned AVGestalt caps (int=%d bool=%d hdr10=%lld->%lld frsv=%d->%d spatial=%d->%d iris_avc=%d)\n",
 	    int_updated, bool_updated, (long long)before_hdr10, (long long)after_hdr10,
-	    before_frsv, after_frsv, (int)has_iris_avc);
+	    before_frsv, after_frsv, before_spatial, after_spatial, (int)has_iris_avc);
 }
 #endif /* ANNIBALE_AVFCAPTURE_CAPS_INC_HOST_TEST */
 

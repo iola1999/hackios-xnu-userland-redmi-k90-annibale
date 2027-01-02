@@ -223,6 +223,40 @@ bkdm1_catacomb_uuid_needs_persist(bool has_persisted_uuid,
 	return memcmp(persisted_uuid, current_uuid, 16u) != 0;
 }
 
+/*
+ * Classify ANNIBALE_FP_IOC_WAIT_FINGER / ANNIBALE_FP_IOC_MATCH non-zero errno values
+ * while an operation sequence remains active on _hwQueue.
+ *
+ * When the display blanks (proximity, idle, or brief power-button press) before
+ * BiometricSupport cancels the running BiometricMatchOperation, the kernel driver's
+ * annibale_fp_panel(false) wakes WAIT_FINGER / MATCH with ECANCELED and clears
+ * fp_unlock_waiting. Exiting _hwQueue on ECANCELED while _activeSeq == seq leaves
+ * _runningBioOp stuck at the head of _activeBioOpsQueue until a passcode unlock +
+ * re-lock cancels it. Returning kBKWaitActionSuspend tells _hwQueue to hide the HUD,
+ * poll passively until the panel wakes, and re-arm warm (wait_finger = 2) + HUD.
+ */
+enum bkdm1_wait_action {
+	kBKWaitActionRetry   = 0,
+	kBKWaitActionSuspend = 1,
+	kBKWaitActionAbort   = 2,
+};
+
+static inline enum bkdm1_wait_action
+bkdm1_classify_wait_errno(int err, bool op_still_active, int e_timedout,
+    int e_intr, int e_canceled)
+{
+	if (!op_still_active) {
+		return kBKWaitActionAbort;
+	}
+	if (err == e_timedout || err == e_intr) {
+		return kBKWaitActionRetry;
+	}
+	if (err == e_canceled) {
+		return kBKWaitActionSuspend;
+	}
+	return kBKWaitActionAbort;
+}
+
 #ifdef __cplusplus
 }
 #endif

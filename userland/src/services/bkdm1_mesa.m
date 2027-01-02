@@ -34,63 +34,6 @@
 #define BKDM1_FP_DIR                "/private/var/annibale/fingerprint"
 #define BKDM1_PROTECTED_CFG_PLIST   "/private/var/annibale/fingerprint/protected_config.plist"
 
-/* The 23G90 aks_get_device_state output is 66 bytes. Its prefix carries
- * the same flags as get_lock_state and the remaining passcode delay. */
-struct bkdm1_device_state {
-	uint32_t flags;
-	uint32_t lockState;
-	uint64_t backoff;
-	uint8_t rest[50];
-} __attribute__((packed));
-
-static bool
-bkdm1_read_device_state(struct bkdm1_device_state *state)
-{
-	typedef int (*ReadState)(int32_t, struct bkdm1_device_state *);
-	static dispatch_once_t once;
-	static ReadState readState;
-	dispatch_once(&once, ^{
-		void *image = dlopen("/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",
-		    RTLD_LAZY | RTLD_LOCAL);
-		if (image) {
-			readState = (ReadState)dlsym(image, "aks_get_device_state");
-		}
-	});
-	return readState && readState(0, state) == 0;
-}
-
-static uint32_t
-bkdm1_query_aks_flags(bool *out_ok)
-{
-	if (out_ok != NULL) {
-		*out_ok = false;
-	}
-	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
-	    IOServiceMatching("AppleKeyStore"));
-	if (svc == IO_OBJECT_NULL) {
-		return 0;
-	}
-	io_connect_t conn = IO_OBJECT_NULL;
-	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
-	IOObjectRelease(svc);
-	if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
-		return 0;
-	}
-	uint64_t in_scalar = 0;
-	uint64_t out_scalar = 0;
-	uint32_t out_cnt = 1;
-	kr = IOConnectCallScalarMethod(conn, kAKSSelectorGetLockState,
-	    &in_scalar, 1, &out_scalar, &out_cnt);
-	IOServiceClose(conn);
-	if (kr != KERN_SUCCESS || out_cnt < 1) {
-		return 0;
-	}
-	if (out_ok != NULL) {
-		*out_ok = true;
-	}
-	return (uint32_t)out_scalar;
-}
-
 @interface BiometricKitXPCServerMesa : BiometricKitXPCServer {
 	int _devFd;
 	dispatch_queue_t _hwQueue;
@@ -416,55 +359,6 @@ bkdm1_query_aks_flags(bool *out_ok)
 		[buf setLength:0];
 	}
 	return 0;
-}
-
-- (int)performRemoveIdentityCommand:(const struct bkdm1_sep_ident *)ident
-{
-	if (ident == NULL || ident->uid != [self currentAccountUserID]) {
-		return EINVAL;
-	}
-	NSRecursiveLock *lock = [self catacombLock];
-	[lock lock];
-	NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:ident->uuid];
-	int rc = [self verifyMesaCatalog];
-	if (!rc && (_loadingUserCatalog || ![super getIdentityObjectByUserID:ident->uid UUID:uuid])) {
-		rc = ESTALE;
-	}
-	BK_TRACE("remove.command check=%#x recentKnown=%d recentTarget=%d", rc,
-	    _lastPublishedUUID != nil, [_lastPublishedUUID isEqual:uuid]);
-	if (rc) {
-		[lock unlock];
-		return rc;
-	}
-	struct annibale_fp_delete_req req;
-	memset(&req, 0, sizeof(req));
-	req.mode = ANNIBALE_FP_DELETE_BY_UUID;
-	req.uid = ident->uid;
-	memcpy(req.uuid, ident->uuid, 16);
-	rc = ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) == 0 ? 0 : (errno ?: EIO);
-	BK_TRACE("remove.driver errno=%d", rc);
-	[lock unlock];
-	return rc;
-}
-
-- (int)performRemoveUserDataCommand:(uint32_t)uid
-{
-	if (uid != [self currentAccountUserID]) {
-		return EINVAL;
-	}
-	NSRecursiveLock *lock = [self catacombLock];
-	[lock lock];
-	int rc = _loadingUserCatalog ? EBUSY : [self verifyMesaCatalog];
-	BK_TRACE("remove.user check=%#x", rc);
-	struct annibale_fp_delete_req req;
-	memset(&req, 0, sizeof(req));
-	req.mode = ANNIBALE_FP_DELETE_ALL_UID;
-	req.uid = uid;
-	if (!rc && ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) != 0) {
-		rc = errno ?: EIO;
-	}
-	[lock unlock];
-	return rc;
 }
 
 - (int)performDropUnlockTokenCommand
@@ -873,19 +767,57 @@ bkdm1_query_aks_flags(bool *out_ok)
 		}
 
 		uint32_t consecutivePartials = 0;
+		BOOL panelSuspended = NO;
+		BOOL fatalAbort = NO;
 		while (atomic_load(&_activeSeq) == seq) {
-			uint32_t waitMs = 1000u;
+			if (panelSuspended) {
+				usleep(50000);
+				if (atomic_load(&_activeSeq) != seq) {
+					break;
+				}
+			}
+			uint32_t waitMs = panelSuspended ? 50u : 1000u;
 			int wrc = ioctl(_devFd, ANNIBALE_FP_IOC_WAIT_FINGER, &waitMs);
+			int werr = wrc == 0 ? 0 : errno;
 			if (atomic_load(&_activeSeq) != seq) {
-				BK_TRACE("match.wait.ended source=%llu errno=%d", (unsigned long long)seq,
-				    wrc == 0 ? 0 : errno);
+				BK_TRACE("match.wait.ended source=%llu errno=%d", (unsigned long long)seq, werr);
 				break;
 			}
+			if (panelSuspended && (wrc == 0 || werr != ECANCELED)) {
+				struct annibale_fp_match_req rewarm = {
+					.uid = uid,
+					.wait_finger = 2u,
+					.for_unlock = (forUnlock && [self getEnabledForUnlock]) ? 1u : 0u,
+				};
+				if (ioctl(_devFd, ANNIBALE_FP_IOC_MATCH, &rewarm) != 0) {
+					int rerr = errno ?: EIO;
+					if (rerr == ECANCELED) {
+						continue;
+					}
+					BK_TRACE("match.rewarm errno=%d", rerr);
+					fatalAbort = YES;
+					break;
+				}
+				panelSuspended = NO;
+				if (atomic_load(&_activeSeq) == seq) {
+					bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+				}
+			}
 			if (wrc != 0) {
-				if (errno == ETIMEDOUT || errno == EINTR) {
+				enum bkdm1_wait_action act = bkdm1_classify_wait_errno(werr,
+				    atomic_load(&_activeSeq) == seq, ETIMEDOUT, EINTR, ECANCELED);
+				if (act == kBKWaitActionRetry) {
 					continue;
 				}
-				BK_TRACE("match.wait errno=%d", errno);
+				if (act == kBKWaitActionSuspend) {
+					if (!panelSuspended) {
+						panelSuspended = YES;
+						bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+					}
+					continue;
+				}
+				BK_TRACE("match.wait errno=%d", werr);
+				fatalAbort = YES;
 				break;
 			}
 
@@ -912,12 +844,23 @@ bkdm1_query_aks_flags(bool *out_ok)
 			BK_TRACE("match.submit source=%llu unlock=%d credentialSet=%d", (unsigned long long)seq,
 			    !!mr.for_unlock, !!mr.for_credential_set);
 			int mrc = ioctl(_devFd, ANNIBALE_FP_IOC_MATCH, &mr);
+			int merr = mrc == 0 ? 0 : errno;
 			BK_TRACE("match.return source=%llu errno=%d ta=%d result=%d", (unsigned long long)seq,
-			    mrc == 0 ? 0 : errno, (int)mr.ta_status, (int)mr.match_status);
+			    merr, (int)mr.ta_status, (int)mr.match_status);
 			if (atomic_load(&_activeSeq) != seq) {
 				break;
 			}
-			if (mrc != 0 && (errno == ETIMEDOUT || errno == EAGAIN || errno == EINTR)) {
+			if (mrc != 0 && merr == ECANCELED) {
+				panelSuspended = YES;
+				bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+				dispatch_async(cmdQ, ^{
+					if (atomic_load(&_activeSeq) == seq) {
+						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
+					}
+				});
+				continue;
+			}
+			if (mrc != 0 && (merr == ETIMEDOUT || merr == EAGAIN || merr == EINTR)) {
 				[self waitForFingerReleaseWithSeq:seq];
 				if (atomic_load(&_activeSeq) == seq) {
 					bkdm1_post_fod_hud(kAnnibaleFODHudReady);
@@ -1049,6 +992,16 @@ bkdm1_query_aks_flags(bool *out_ok)
 			BK_TRACE("match.cleanup source=%llu", (unsigned long long)seq);
 			bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
 			(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
+			if (fatalAbort) {
+				dispatch_async(cmdQ, ^{
+					if (atomic_load(&_activeSeq) == seq) {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
+						[self switchToNextBioOperation:YES];
+					}
+				});
+			}
 		}
 	});
 	return 0;
@@ -1068,12 +1021,21 @@ bkdm1_query_aks_flags(bool *out_ok)
 	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
 
 	dispatch_async(_hwQueue, ^{
+		BOOL panelSuspended = NO;
+		BOOL fatalAbort = NO;
 		if (atomic_load(&_activeSeq) == seq) {
 			bkdm1_post_fod_hud(kAnnibaleFODHudReady);
 		}
 		while (atomic_load(&_activeSeq) == seq) {
-			uint32_t waitMs = 1000u;
+			if (panelSuspended) {
+				usleep(50000);
+				if (atomic_load(&_activeSeq) != seq) {
+					break;
+				}
+			}
+			uint32_t waitMs = panelSuspended ? 50u : 1000u;
 			int wrc = ioctl(_devFd, ANNIBALE_FP_IOC_WAIT_FINGER, &waitMs);
+			int werr = wrc == 0 ? 0 : errno;
 			if (atomic_load(&_activeSeq) != seq) {
 				break;
 			}
@@ -1091,13 +1053,38 @@ bkdm1_query_aks_flags(bool *out_ok)
 				});
 				return;
 			}
-			if (errno != ETIMEDOUT && errno != EINTR) {
-				break;
+			enum bkdm1_wait_action act = bkdm1_classify_wait_errno(werr,
+			    atomic_load(&_activeSeq) == seq, ETIMEDOUT, EINTR, ECANCELED);
+			if (act == kBKWaitActionRetry) {
+				if (panelSuspended) {
+					panelSuspended = NO;
+					bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+				}
+				continue;
 			}
+			if (act == kBKWaitActionSuspend) {
+				if (!panelSuspended) {
+					panelSuspended = YES;
+					bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+				}
+				continue;
+			}
+			fatalAbort = YES;
+			break;
 		}
 		BK_TRACE("presence.exit source=%llu", (unsigned long long)seq);
 		if (atomic_load(&_activeSeq) == seq) {
 			bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+			if (fatalAbort) {
+				dispatch_async(cmdQ, ^{
+					if (atomic_load(&_activeSeq) == seq) {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
+						[self switchToNextBioOperation:YES];
+					}
+				});
+			}
 		}
 	});
 	return 0;

@@ -37,7 +37,12 @@ if args[0] in ('pull', 'push'):
     sys.exit(0)
 cmd = shlex.split(args[1])[2]                                   # shell 'su -c CMD'
 for a, b in (('readlink -f /dev/block/by-name/darwin_var', 'echo ' + phone + '/by-name/darwin_var'),
-             ('/dev/block/by-name/', phone + '/by-name/'), ('blockdev --getsize64', 'stat -f %z'),
+             ('/dev/block/by-name/', phone + '/by-name/'),
+             (' -C / vendor/etc/sensors', ' -C ' + phone + '/fs vendor/etc/sensors'),
+             ('/vendor/etc/sensors', phone + '/fs/vendor/etc/sensors'),
+             ('/odm/etc/sensors', phone + '/fs/odm/etc/sensors'),
+             ('/mnt/vendor/persist/sensors', phone + '/fs/mnt/vendor/persist/sensors'),
+             ('blockdev --getsize64', 'stat -f %z'),
              ('sha256sum', 'shasum -a 256'), ('conv=notrunc,fsync', 'conv=notrunc'), ('id -u', 'echo 0')):
     cmd = cmd.replace(a, b)
 sys.exit(subprocess.run(['bash', '-c', here(cmd)]).returncode)
@@ -95,6 +100,13 @@ def convert(work, nvram):
 
 def new_install(work):
     d = phone(work, True)
+    for rel, body in (('vendor/etc/sensors/sns_reg_config', b'version=1\n'),
+                      ('odm/etc/sensors/config/json.lst', b'sm8750_lsm6dsv_0.json\n'),
+                      ('mnt/vendor/persist/sensors/registry/registry/cal.json', b'{"cal":1}\n')):
+        p = os.path.join(d, 'fs', rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'wb') as f:
+            f.write(body)
     part = os.path.join(d, 'by-name', 'darwin_var')
     bin_dir = os.path.join(work, 'bin')
     env = dict(os.environ, FAKE_PHONE=d, PATH=bin_dir + os.pathsep + os.environ['PATH'])
@@ -105,7 +117,13 @@ def new_install(work):
     problems = [] if container_blocks(part) == PART // 4096 else ['container of %s blocks' % container_blocks(part)]
     c = apfs.Container(part)
     try:
-        mode = stat.S_IMODE(c.volumes()[0].inode(apfs.ROOT_DIR_INO_NUM).mode)
+        vol = c.volumes()[0]
+        mode = stat.S_IMODE(vol.inode(apfs.ROOT_DIR_INO_NUM).mode)
+        for want_path in ('/annibale/vendor/etc/sensors/sns_reg_config',
+                          '/annibale/odm/etc/sensors/config/json.lst',
+                          '/annibale/persist/sensors/registry/registry/cal.json'):
+            if vol.lookup(want_path)[0] is None:
+                problems.append('missing seeded sensor file: ' + want_path)
     finally:
         c.close()
     if mode != 0o755:

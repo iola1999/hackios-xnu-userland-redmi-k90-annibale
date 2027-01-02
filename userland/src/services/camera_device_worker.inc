@@ -592,7 +592,7 @@ worker(void *context)
 			}
 		}
 		worker_stamp(timing, AE_TRACE_DONE, 0);
-		bool af_now, af_locked;
+		bool af_now, af_locked, face_enabled;
 		int64_t focus_cmdid;
 		float af_win[4];
 		pthread_mutex_lock(&s->lock);
@@ -604,6 +604,7 @@ worker(void *context)
 		af_now = s->af_now;
 		s->af_now = false;
 		af_locked = s->af_locked;
+		face_enabled = s->face_enabled;
 		focus_cmdid = s->focus_cmdid;
 		s->focus_cmdid = 0;
 		memcpy(af_win, s->af_window, sizeof(af_win));
@@ -624,8 +625,8 @@ worker(void *context)
 		/* parked and the scene still what it was focused on: the frame is a stable focus result */
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
 		focus_cmdid = focus_cmdid_echo_frame(&cmd_echo, focus_cmdid, af_searching);
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked && af_stable, af_stable,
-		    af.at, focus_cmdid);
+		CFDictionaryRef metadata = frame_metadata_with_faces(&isp, f, s->port, af_status, af_locked && af_stable, af_stable,
+		    af.at, focus_cmdid, face_enabled);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer

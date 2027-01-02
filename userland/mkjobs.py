@@ -219,6 +219,10 @@ assert not any(word in 'com.apple.systemstatusd' for word in DENY), "systemstatu
 assert not any(word in 'com.apple.calaccessd' for word in DENY), "calaccessd must not be in DENY"
 assert not any(word in 'com.apple.usernotificationsd' for word in DENY), "usernotificationsd must not be in DENY"
 assert not any(word in 'com.apple.assetsd' for word in DENY), "assetsd must not be in DENY"
+assert not any(word in 'com.apple.telephonyutilities.callservicesd' for word in DENY), "callservicesd must not be in DENY"
+assert not any(word in 'com.apple.StatusKitAgent' for word in DENY), "StatusKitAgent must not be in DENY"
+assert not any(word in 'com.apple.airplayd' for word in DENY), "airplayd must not be in DENY"
+assert not any(word in 'com.apple.translationd' for word in DENY), "translationd must not be in DENY"
 
 # Variant-only plists that never load on standard UI iOS and would sort before and shadow the real
 # iOS plist of the same Label (e.g. com.apple.sysdiagnose.darwinos.plist before com.apple.sysdiagnose.plist).
@@ -443,6 +447,16 @@ if rest:
         # timezone/DB/preference changes) so _EKAlarmEngine arms and delivers Calendar alerts across reboots.
         if label == 'com.apple.calaccessd' and events.get('com.apple.notifyd.matching'):
             retained['com.apple.notifyd.matching'] = events['com.apple.notifyd.matching']
+        # callservicesd wakes on CoreTelephony capability changes, first_unlock / FaceTime / voicemail
+        # notifyd streams, and call-history / app-registration distnoted events to coordinate CallKit
+        # and InCallService incoming/outgoing call sessions.
+        if label == 'com.apple.telephonyutilities.callservicesd':
+            for stream in ('com.apple.CTTelephonyCenter', 'com.apple.distnoted.matching',
+                           'com.apple.notifyd.matching'):
+                if events.get(stream):
+                    retained[stream] = events[stream]
+        if label == 'com.apple.StatusKitAgent' and events.get('com.apple.rapport.matching'):
+            retained['com.apple.rapport.matching'] = events['com.apple.rapport.matching']
         # nsurlsessiond uses this event to wake weatherd for its background sessions.
         if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
             retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']

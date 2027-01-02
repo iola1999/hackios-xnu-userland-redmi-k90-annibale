@@ -130,3 +130,95 @@ still_exif_orientation(const struct stream *s)
 	}
 	return 0;
 }
+
+static bool
+stream_copy_recording_prop(struct stream *s, CFStringRef key, CFTypeRef *value_out)
+{
+	if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		bool rec = s->recording_in_progress;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = CFRetain(rec ? kCFBooleanTrue : kCFBooleanFalse);
+		return true;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		pthread_mutex_lock(&s->lock);
+		double fps = s->max_allowed_fps > 0.0 ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = number_f(fps);
+		return true;
+	}
+	if (key_is(key, "FaceDetectionEnabled")) {
+		pthread_mutex_lock(&s->lock);
+		bool on = s->face_enabled;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = CFRetain(on ? kCFBooleanTrue : kCFBooleanFalse);
+		return true;
+	}
+	if (key_is(key, "FaceDetectionConfiguration")) {
+		pthread_mutex_lock(&s->lock);
+		*value_out = s->face_config != NULL ? CFRetain(s->face_config) : new_dict();
+		pthread_mutex_unlock(&s->lock);
+		return true;
+	}
+	return false;
+}
+
+static bool
+stream_set_recording_prop(struct stream *s, CFStringRef key, CFTypeRef value)
+{
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool rec = false;
+		if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+			rec = CFBooleanGetValue(value);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			rec = CFNumberGetValue(value, kCFNumberSInt64Type, &n) && n != 0;
+		}
+		pthread_mutex_lock(&s->lock);
+		bool changed = (s->recording_in_progress != rec);
+		s->recording_in_progress = rec;
+		double fps = s->max_allowed_fps > s->max_fps ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		if (changed) {
+			say("stream: video recording %s (pool cap %u)", rec ? "active" : "stopped",
+			    rec ? (fps >= 55.0 ? ANNIBALE_CAM_POOL_RECORD_60_CAP : ANNIBALE_CAM_POOL_RECORD_30_CAP) :
+			        ANNIBALE_CAM_POOL_STEADY_CAP);
+		}
+		return true;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		double fps = 0.0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
+		}
+		pthread_mutex_lock(&s->lock);
+		s->max_allowed_fps = fps;
+		pthread_mutex_unlock(&s->lock);
+		say_once("stream: set", key, value);
+		return true;
+	}
+	if (key_is(key, "FaceDetectionEnabled")) {
+		bool on = false;
+		if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+			on = CFBooleanGetValue(value);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			on = CFNumberGetValue(value, kCFNumberSInt64Type, &n) && n != 0;
+		}
+		pthread_mutex_lock(&s->lock);
+		s->face_enabled = on;
+		pthread_mutex_unlock(&s->lock);
+		return true;
+	}
+	if (key_is(key, "FaceDetectionConfiguration")) {
+		pthread_mutex_lock(&s->lock);
+		if (s->face_config != NULL) {
+			CFRelease(s->face_config);
+		}
+		s->face_config = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
+		pthread_mutex_unlock(&s->lock);
+		return true;
+	}
+	return false;
+}

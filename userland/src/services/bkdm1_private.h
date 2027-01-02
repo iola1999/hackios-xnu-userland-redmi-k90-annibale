@@ -63,8 +63,68 @@ bkdm1_session_state(bool queried, uint32_t flags, uint64_t backoff, bool lockedO
 }
 
 #ifdef __OBJC__
+#import <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+
 extern os_log_t __osLog;
 extern os_log_t __osLogTrace;
+
+/* The 23G90 aks_get_device_state output is 66 bytes. Its prefix carries
+ * the same flags as get_lock_state and the remaining passcode delay. */
+struct bkdm1_device_state {
+	uint32_t flags;
+	uint32_t lockState;
+	uint64_t backoff;
+	uint8_t rest[50];
+} __attribute__((packed));
+
+static inline bool
+bkdm1_read_device_state(struct bkdm1_device_state *state)
+{
+	typedef int (*ReadState)(int32_t, struct bkdm1_device_state *);
+	static dispatch_once_t once;
+	static ReadState readState;
+	dispatch_once(&once, ^{
+		void *image = dlopen("/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",
+		    RTLD_LAZY | RTLD_LOCAL);
+		if (image) {
+			readState = (ReadState)dlsym(image, "aks_get_device_state");
+		}
+	});
+	return readState && readState(0, state) == 0;
+}
+
+static inline uint32_t
+bkdm1_query_aks_flags(bool *out_ok)
+{
+	if (out_ok != NULL) {
+		*out_ok = false;
+	}
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
+	    IOServiceMatching("AppleKeyStore"));
+	if (svc == IO_OBJECT_NULL) {
+		return 0;
+	}
+	io_connect_t conn = IO_OBJECT_NULL;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+	IOObjectRelease(svc);
+	if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
+		return 0;
+	}
+	uint64_t in_scalar = 0;
+	uint64_t out_scalar = 0;
+	uint32_t out_cnt = 1;
+	kr = IOConnectCallScalarMethod(conn, kAKSSelectorGetLockState,
+	    &in_scalar, 1, &out_scalar, &out_cnt);
+	IOServiceClose(conn);
+	if (kr != KERN_SUCCESS || out_cnt < 1) {
+		return 0;
+	}
+	if (out_ok != NULL) {
+		*out_ok = true;
+	}
+	return (uint32_t)out_scalar;
+}
 
 @interface NSXPCListener (BiometricPrivate)
 - (void)_setQueue:(dispatch_queue_t)queue;

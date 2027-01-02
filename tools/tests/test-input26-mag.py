@@ -148,6 +148,19 @@ int main(void) {
         feed_sample(i, 0, 120.0 + (double)(i % 3), -40.0, 20.0);
     }
     assert(!hard_iron.valid);
+    uint32_t count_before_freeze = hard_iron.count;
+    /* Stillness freeze: ambient magnetic disturbance while device is not rotating is ignored by sphere fit. */
+    input26_mag_set_rotating(false);
+    for (uint32_t i = 21; i <= 30; i++) {
+        mock_abs_time += 50000000ULL;
+        feed_sample(i, 0, -200.0 + 30.0 * (double)i, 150.0, -90.0);
+    }
+    assert(hard_iron.count == count_before_freeze && !hard_iron.valid);
+    float spu_raw[3] = { 0 }, spu_bias[3] = { 0 };
+    uint8_t spu_acc = 99u;
+    assert(input26_mag_get_spu9_state(spu_raw, spu_bias, &spu_acc) && spu_acc == 0u);
+    input26_mag_set_rotating(true);
+    mag_hard_iron_reset(&hard_iron);
 
     /* 2. Full 3D rotation with hard-iron offset (85, -62, 44) uT and true Earth radius 48 uT. */
     const double true_bias[3] = { 85.0, -62.0, 44.0 };

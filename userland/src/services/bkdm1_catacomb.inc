@@ -623,3 +623,52 @@
 	}
 	return 0;
 }
+
+- (int)performRemoveIdentityCommand:(const struct bkdm1_sep_ident *)ident
+{
+	if (ident == NULL || ident->uid != [self currentAccountUserID]) {
+		return EINVAL;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:ident->uuid];
+	int rc = [self verifyMesaCatalog];
+	if (!rc && (_loadingUserCatalog || ![super getIdentityObjectByUserID:ident->uid UUID:uuid])) {
+		rc = ESTALE;
+	}
+	BK_TRACE("remove.command check=%#x recentKnown=%d recentTarget=%d", rc,
+	    _lastPublishedUUID != nil, [_lastPublishedUUID isEqual:uuid]);
+	if (rc) {
+		[lock unlock];
+		return rc;
+	}
+	struct annibale_fp_delete_req req;
+	memset(&req, 0, sizeof(req));
+	req.mode = ANNIBALE_FP_DELETE_BY_UUID;
+	req.uid = ident->uid;
+	memcpy(req.uuid, ident->uuid, 16);
+	rc = ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) == 0 ? 0 : (errno ?: EIO);
+	BK_TRACE("remove.driver errno=%d", rc);
+	[lock unlock];
+	return rc;
+}
+
+- (int)performRemoveUserDataCommand:(uint32_t)uid
+{
+	if (uid != [self currentAccountUserID]) {
+		return EINVAL;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	int rc = _loadingUserCatalog ? EBUSY : [self verifyMesaCatalog];
+	BK_TRACE("remove.user check=%#x", rc);
+	struct annibale_fp_delete_req req;
+	memset(&req, 0, sizeof(req));
+	req.mode = ANNIBALE_FP_DELETE_ALL_UID;
+	req.uid = uid;
+	if (!rc && ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) != 0) {
+		rc = errno ?: EIO;
+	}
+	[lock unlock];
+	return rc;
+}

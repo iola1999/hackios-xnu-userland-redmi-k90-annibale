@@ -176,26 +176,33 @@ test_avgestalt_align_dict(void)
 	assert(get_i64(d, CFSTR("AVGQRearFacingCameraVideoCapture720pMaxFPS")) == 60);
 	CFRelease(d);
 
-	/* Boolean dictionary alignment: clear MultiCam / FRSV, preserve unrelated bool caps. */
+	/* Boolean dictionary alignment: clear FOA SpatialAudioCapture unconditionally, MultiCam / FRSV when !has_hw_hevc. */
 	CFMutableDictionaryRef bd = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(bd, CFSTR("AVGQX3DWIDHL6QYY3OCER3G5UEM2QU"), kCFBooleanTrue);
 	CFDictionarySetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ"), kCFBooleanTrue);
 	CFDictionarySetValue(bd, CFSTR("AVGQCaptureSessionSupportsMultiCamCapture"), kCFBooleanTrue);
 	CFDictionarySetValue(bd, CFSTR("AVGQHEVCEncodingCapability"), kCFBooleanTrue);
 	CFDictionarySetValue(bd, CFSTR("AVGQCameraCapability"), kCFBooleanTrue);
 
-	assert(annibale_avf_align_bool_dict(bd, true, true) == 0);
-	assert(CFDictionaryGetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ")) == kCFBooleanTrue);
 	assert(annibale_avf_align_bool_dict(bd, false, false) == -1);
 	assert(annibale_avf_align_bool_dict(NULL, true, false) == -1);
 	assert(annibale_avf_align_bool_dict(CFSTR("not-a-dict"), true, false) == -1);
 
+	/* Even when has_hw_hevc is true, FOA SpatialAudioCapture is cleared while MultiCam stays untouched. */
+	assert(annibale_avf_align_bool_dict(bd, true, true) == 1);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQX3DWIDHL6QYY3OCER3G5UEM2QU")) == kCFBooleanFalse);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ")) == kCFBooleanTrue);
+
 	CFMutableDictionaryRef bempty = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	assert(annibale_avf_align_bool_dict(bempty, true, false) == -1);
+	assert(annibale_avf_align_bool_dict(bempty, true, true) == 0);
 	CFRelease(bempty);
 
-	assert(annibale_avf_align_bool_dict(bd, true, false) == 2);
+	CFDictionarySetValue(bd, CFSTR("AVGQX3DWIDHL6QYY3OCER3G5UEM2QU"), kCFBooleanTrue);
+	assert(annibale_avf_align_bool_dict(bd, true, false) == 3);
+	assert(CFDictionaryGetValue(bd, CFSTR("AVGQX3DWIDHL6QYY3OCER3G5UEM2QU")) == kCFBooleanFalse);
 	assert(CFDictionaryGetValue(bd, CFSTR("AVGQ6HD7ZNZD33DG7SG4DOHIPW4SUQ")) == kCFBooleanFalse);
 	assert(CFDictionaryGetValue(bd, CFSTR("AVGQCaptureSessionSupportsMultiCamCapture")) == kCFBooleanFalse);
 	assert(CFDictionaryGetValue(bd, CFSTR("AVGQHEVCEncodingCapability")) == kCFBooleanTrue);

@@ -72,6 +72,7 @@ static bool cached_valid;
 static struct mag_hard_iron_state hard_iron;
 static _Atomic int64_t mag_report_interval_us = -1;
 static _Atomic uint64_t mag_last_dispatch_us;
+static _Atomic bool mag_device_rotating = true;
 static pthread_once_t mag_timebase_once = PTHREAD_ONCE_INIT;
 static mach_timebase_info_data_t mag_timebase;
 
@@ -244,7 +245,7 @@ mag_calibrate_xyz(struct mag_hard_iron_state *st, const struct annibale_motion_s
 	double z = sample->sample.xyz_milli[2] / 1000.0;
 
 	if (sample->sample.ssc_status == 0) {
-		if (update_fit) {
+		if (update_fit && atomic_load(&mag_device_rotating)) {
 			bool was_valid = st->valid;
 			mag_hard_iron_observe(st, x, y, z);
 			if (!was_valid && st->valid) {
@@ -312,6 +313,47 @@ void
 input26_mag_set_report_interval(int64_t interval)
 {
 	atomic_store(&mag_report_interval_us, interval);
+}
+
+void
+input26_mag_set_rotating(bool rotating)
+{
+	atomic_store(&mag_device_rotating, rotating);
+}
+
+static uint8_t
+mag_spu_accuracy_from_state(uint64_t ssc_status, bool fit_valid)
+{
+	if (ssc_status >= 3u) {
+		return 6u;
+	}
+	if (ssc_status == 2u) {
+		return 4u;
+	}
+	if (ssc_status == 1u) {
+		return 2u;
+	}
+	return fit_valid ? 4u : 0u;
+}
+
+bool
+input26_mag_get_spu9_state(float raw_ut[3], float bias_ut[3], uint8_t *spu_accuracy)
+{
+	bool valid;
+
+	pthread_mutex_lock(&mag_lock);
+	valid = cached_valid;
+	if (valid) {
+		for (unsigned i = 0; i < 3u; i++) {
+			raw_ut[i] = (float)cached.sample.xyz_milli[i] / 1000.0f;
+			bias_ut[i] = (cached.sample.ssc_status == 0 && hard_iron.valid) ?
+			    (float)hard_iron.bias[i] : 0.0f;
+		}
+		*spu_accuracy = mag_spu_accuracy_from_state(cached.sample.ssc_status,
+		    hard_iron.valid);
+	}
+	pthread_mutex_unlock(&mag_lock);
+	return valid;
 }
 
 IOHIDEventRef
@@ -405,6 +447,7 @@ input26_mag_start(IOHIDEventSystemClientRef client)
 {
 	atomic_store(&mag_report_interval_us, -1);
 	atomic_store(&mag_last_dispatch_us, 0);
+	atomic_store(&mag_device_rotating, true);
 	last_sequence = 0;
 	pthread_mutex_lock(&mag_lock);
 	cached_valid = false;

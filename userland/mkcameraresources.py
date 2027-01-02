@@ -41,6 +41,9 @@ frames only, and the capture graph or photo coordinator fails when the resources
 - UsesQuantizationScalingMatrix_H264_Steep_16_48: AVH264Settings requests Apple AVE2's custom
   steep quantization scaling matrix preset and scales bitrate tables for it; SM8750 Iris H.264
   uses standard quantization matrices.
+- MultiCamSupported: K90's /dev/annibale-camera opens one physical sensor stream at a time;
+  marking device formats single-camera prevents uninjected third-party apps from selecting
+  AVCaptureMultiCamSession and hitting dual-sensor contention.
 """
 
 import argparse
@@ -70,6 +73,7 @@ ISP_FEATURES = (
     "cinematicAudioCaptureSupported",
     "HEVCPreferred",
     "UsesQuantizationScalingMatrix_H264_Steep_16_48",
+    "MultiCamSupported",
 )
 OMITTED_KEYS = (
     "stillImageDepthDataType", "SupportedDepthDataFormats",

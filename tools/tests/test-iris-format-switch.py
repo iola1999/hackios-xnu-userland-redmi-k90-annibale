@@ -182,12 +182,26 @@ static OSStatus VTDecoderSessionCreatePixelBuffer(VTDecoderSessionRef s, VTDecod
 	(void)s; (void)f;
 	struct fake_cf_obj *p = calloc(1, sizeof(*p)); p->refcnt = 1; cf_live++; *out = p; return noErr;
 }
+static VTDecodeFrameRef emitted_refs[32];
+static OSStatus emitted_statuses[32];
+static unsigned emitted_count;
 static OSStatus VTDecoderSessionEmitDecodedFrame(VTDecoderSessionRef s, VTDecodeFrameRef f, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img) {
-	(void)s; (void)f; (void)st; (void)fl; (void)img; return noErr;
+	(void)s; (void)fl; (void)img;
+	if (emitted_count < 32) {
+		emitted_refs[emitted_count] = f;
+		emitted_statuses[emitted_count] = st;
+		emitted_count++;
+	}
+	return noErr;
 }
 
 #include <sys/annibale_iris.h>
 static unsigned hw_opens, hw_closes;
+static uint32_t last_open_codec_type;
+static int sim_bframe_mode;
+static unsigned sim_step;
+static uint64_t sim_held_tag;
+static uint64_t sim_queued_tag;
 static uint8_t last_bs[4096];
 static size_t last_bs_len;
 
@@ -198,6 +212,7 @@ static int iris_sys_ioctl(int fd, unsigned long req, void *arg) {
 	if (req == IRIS_IOC_OPEN_SESSION) {
 		struct iris_session_params *sp = arg;
 		hw_opens++;
+		last_open_codec_type = sp->codec_type;
 		sp->session_id = hw_opens;
 		return 0;
 	}
@@ -207,6 +222,45 @@ static int iris_sys_ioctl(int fd, unsigned long req, void *arg) {
 		if (df->input_len > 0 && df->input_len <= sizeof(last_bs)) {
 			memcpy(last_bs, (const void *)(uintptr_t)df->input_user_addr, df->input_len);
 			last_bs_len = df->input_len;
+		}
+		if (sim_bframe_mode) {
+			if ((df->flags & IRIS_FRAME_POLL) != 0) {
+				if (sim_queued_tag != 0) {
+					df->flags = IRIS_FRAME_DECODED;
+					df->out_tag = sim_queued_tag;
+					sim_queued_tag = 0;
+				} else {
+					df->flags = IRIS_FRAME_NEED_MORE;
+				}
+				return 0;
+			}
+			if ((df->flags & IRIS_FRAME_DRAIN) != 0) {
+				if (sim_held_tag != 0) {
+					df->flags = IRIS_FRAME_DECODED;
+					df->out_tag = sim_held_tag;
+					sim_held_tag = 0;
+				} else {
+					df->flags = IRIS_FRAME_NEED_MORE;
+				}
+				return 0;
+			}
+			sim_step++;
+			if (sim_step == 1) { /* I0 */
+				df->flags = IRIS_FRAME_DECODED;
+				df->out_tag = df->in_tag;
+			} else if (sim_step == 2) { /* P3 held in DPB */
+				sim_held_tag = df->in_tag;
+				df->flags = IRIS_FRAME_NEED_MORE;
+			} else if (sim_step == 3) { /* B1 emitted before P3 */
+				df->flags = IRIS_FRAME_DECODED;
+				df->out_tag = df->in_tag;
+			} else { /* B2 emitted, and P3 ready on subsequent POLL */
+				df->flags = IRIS_FRAME_DECODED;
+				df->out_tag = df->in_tag;
+				sim_queued_tag = sim_held_tag;
+				sim_held_tag = 0;
+			}
+			return 0;
 		}
 		df->flags = IRIS_FRAME_DECODED;
 		df->out_tag = df->in_tag;
@@ -421,10 +475,66 @@ int main(void) {
 	assert(vt->derived_class->decode_frame(dec, (void *)3, &asamp, 0, NULL) == noErr);
 	assert(last_bs_len == (sizeof(av1c_a) - 4) + sizeof(av1_frame));
 	assert(memcmp(last_bs, av1c_a + 4, sizeof(av1c_a) - 4) == 0);
+	/* AV1 Spec 7.5: when sample starts with OBU_TEMPORAL_DELIMITER (0x12 0x00), configOBUs
+	 * must be inserted AFTER 0x12 0x00, and leading TD in av1C must be stripped cleanly. */
+	uint8_t av1c_td[] = { 0x81, 0x08, 0x0c, 0x00, 0x12, 0x00, 0x0a, 0x03, 0x00, 0x00, 0x10 };
+	struct fake_fmt f_td = { .sub = (CMVideoCodecType)'av01', .w = 1280, .h = 720, .cfg = { av1c_td, sizeof(av1c_td) } };
+	assert(vt->derived_class->can_accept_format(dec, &f_td));
+	assert(vt->derived_class->reset_format(dec, sess, &f_td) == noErr);
+	static const uint8_t av1_td_frame[] = { 0x12, 0x00, 0x32, 0x02, 0x10, 0x00 };
+	struct fake_sample asamp_td = { av1_td_frame, sizeof(av1_td_frame) };
+	last_bs_len = 0;
+	assert(vt->derived_class->decode_frame(dec, (void *)4, &asamp_td, 1u, NULL) == noErr);
+	assert(last_bs_len == 2 + 5 + 4);
+	assert(last_bs[0] == 0x12 && last_bs[1] == 0x00);
+	assert(memcmp(last_bs + 2, av1c_a + 4, 5) == 0);
+	assert(memcmp(last_bs + 7, av1_td_frame + 2, 4) == 0);
+	vt->base_class->invalidate(dec); vt->base_class->finalize(dec); CFRelease(dec);
+
+	/* 5. Sync vs Async HFI_PROP_DECODE_ORDER_OUTPUT & B-frame display-order reordering */
+	assert(iris_decoder_create_instance(kCMVideoCodecType_H264, NULL, &dec) == noErr);
+	vt = last_vtable;
+	/* start_session defaults to display_order (IRIS_CODEC_FLAG_DISPLAY_ORDER set). */
+	assert(vt->derived_class->start_session(dec, sess, &afmt) == noErr);
+	assert(last_open_codec_type == (IRIS_CODEC_H264 | IRIS_CODEC_FLAG_DISPLAY_ORDER));
+	/* Synchronous decode_frame (decode_flags == 0) before frame 0 reopens in decode-order (1-in-1-out) mode. */
+	static const uint8_t avc_idr[] = { 0, 0, 0, 2, 0x65, 0x88 };
+	struct fake_sample avcsamp = { avc_idr, sizeof(avc_idr) };
+	assert(vt->derived_class->decode_frame(dec, (void *)0x10, &avcsamp, 0u, NULL) == noErr);
+	assert(last_open_codec_type == IRIS_CODEC_H264);
+
+	/* Explicit AllowFrameReordering = false keeps decode-order even on async decode_flags = 1. */
+	assert(vt->base_class->set_property(dec, CFSTR("AllowFrameReordering"), kCFBooleanFalse) == noErr);
+	CFTypeRef prop_val = NULL;
+	assert(vt->base_class->copy_property(dec, CFSTR("AllowFrameReordering"), NULL, &prop_val) == noErr);
+	assert(prop_val == kCFBooleanFalse);
+	assert(vt->derived_class->reset_format(dec, sess, &afmt) == noErr);
+	assert(last_open_codec_type == IRIS_CODEC_H264);
+	vt->base_class->invalidate(dec); vt->base_class->finalize(dec); CFRelease(dec);
+
+	/* Async B-frame session (decode_flags = 1) keeps IRIS_CODEC_FLAG_DISPLAY_ORDER and emits I0, B1, B2, P3. */
+	assert(iris_decoder_create_instance(kCMVideoCodecType_H264, NULL, &dec) == noErr);
+	vt = last_vtable;
+	assert(vt->derived_class->start_session(dec, sess, &afmt) == noErr);
+	assert(last_open_codec_type == (IRIS_CODEC_H264 | IRIS_CODEC_FLAG_DISPLAY_ORDER));
+	sim_bframe_mode = 1; sim_step = 0; sim_held_tag = 0; sim_queued_tag = 0; emitted_count = 0;
+	assert(vt->derived_class->decode_frame(dec, (void *)0x101, &avcsamp, 1u, NULL) == noErr); /* I0 */
+	assert(emitted_count == 1 && emitted_refs[0] == (void *)0x101);
+	assert(vt->derived_class->decode_frame(dec, (void *)0x102, &avcsamp, 1u, NULL) == noErr); /* P3 held */
+	assert(emitted_count == 1);
+	assert(vt->derived_class->decode_frame(dec, (void *)0x103, &avcsamp, 1u, NULL) == noErr); /* B1 */
+	assert(emitted_count == 2 && emitted_refs[1] == (void *)0x103);
+	assert(vt->derived_class->decode_frame(dec, (void *)0x104, &avcsamp, 1u, NULL) == noErr); /* B2 + P3 via POLL */
+	assert(emitted_count == 4 && emitted_refs[2] == (void *)0x104 && emitted_refs[3] == (void *)0x102);
+	/* Mid-stream synchronous call (decode_flags == 0) while frame is held in DPB drains before returning. */
+	sim_step = 1; emitted_count = 0;
+	assert(vt->derived_class->decode_frame(dec, (void *)0x202, &avcsamp, 0u, NULL) == noErr);
+	assert(emitted_count == 1 && emitted_refs[0] == (void *)0x202);
+	sim_bframe_mode = 0;
 	vt->base_class->invalidate(dec); vt->base_class->finalize(dec); CFRelease(dec);
 
 	assert(cf_live == 0);
-	puts("PASS: Iris format admission, multi-array hvcC, AV1 reuse, and reset_format preservation verified");
+	puts("PASS: Iris format admission, sync/async B-frame display-order, and AV1 TD ordering verified");
 	return 0;
 }
 '''

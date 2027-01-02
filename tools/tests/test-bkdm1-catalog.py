@@ -9,8 +9,11 @@ SERVICES = Path(__file__).resolve().parents[2] / 'userland/src/services'
 HARNESS = r'''
 #import <Foundation/Foundation.h>
 #include <sys/ioctl.h>
+#include <stdatomic.h>
 #include <assert.h>
 #include "annibale_fp.h"
+
+@class BiometricKitIdentity;
 
 static int listError, accessoryError, saveError, deleteError, loadError;
 static unsigned deleteCalls, syncCalls, persistSaves;
@@ -23,9 +26,51 @@ static uint32_t userState;
 static NSMutableArray *active;
 static dispatch_queue_t commands;
 static struct annibale_fp_list bootList;
+static _Atomic int matchPhase;
+static _Atomic unsigned warmCalls, matchCalls;
+static BiometricKitIdentity *lastMatchedIdentity;
+static dispatch_semaphore_t matchDoneSem;
 
 static int listIoctl(int fd, unsigned long command, ...) {
     if (command == ANNIBALE_FP_IOC_CANCEL) return 0;
+    if (command == ANNIBALE_FP_IOC_GET_STATUS) {
+        va_list ap;
+        va_start(ap, command);
+        struct annibale_fp_status *st = va_arg(ap, struct annibale_fp_status *);
+        va_end(ap);
+        memset(st, 0, sizeof(*st));
+        st->panel_on = 1;
+        st->fod_down = 0;
+        return 0;
+    }
+    if (command == ANNIBALE_FP_IOC_WAIT_FINGER) {
+        int phase = atomic_fetch_add(&matchPhase, 1);
+        /* Phase 0..1: panel blanked -> ECANCELED; Phase 2: panel woke, finger down. */
+        if (phase < 2) {
+            errno = ECANCELED;
+            return -1;
+        }
+        va_list ap;
+        va_start(ap, command);
+        *va_arg(ap, uint32_t *) = 1u;
+        va_end(ap);
+        return 0;
+    }
+    if (command == ANNIBALE_FP_IOC_MATCH) {
+        va_list ap;
+        va_start(ap, command);
+        struct annibale_fp_match_req *mr = va_arg(ap, struct annibale_fp_match_req *);
+        va_end(ap);
+        if (mr->wait_finger == 2u) {
+            atomic_fetch_add(&warmCalls, 1u);
+            return 0;
+        }
+        atomic_fetch_add(&matchCalls, 1u);
+        mr->match_status = 1;
+        mr->bio_unlock_armed = mr->for_unlock ? 1u : 0u;
+        mr->matched = bootList.items[0];
+        return 0;
+    }
     if (command == ANNIBALE_FP_IOC_DELETE) {
         va_list ap;
         va_start(ap, command);
@@ -57,6 +102,18 @@ os_log_t __osLog, __osLogTrace;
 @implementation BiometricKitIdentity
 + (BOOL)supportsSecureCoding { return NO; }
 + (instancetype)biometricKitIdentity { return [self new]; }
+@end
+@implementation BiometricKitXPCExportedClientObject
+- (void)enrollResult:(BiometricKitIdentity *)identity details:(NSDictionary *)details {
+    (void)identity; (void)details;
+}
+- (void)matchResult:(BiometricKitIdentity *)identity details:(NSDictionary *)details {
+    (void)details;
+    lastMatchedIdentity = identity;
+    if (matchDoneSem != NULL) {
+        dispatch_semaphore_signal(matchDoneSem);
+    }
+}
 @end
 @implementation UserProtectedConfig @end
 @implementation SystemProtectedConfig @end
@@ -164,6 +221,8 @@ os_log_t __osLog, __osLogTrace;
     assert([@"user" writeToFile:@"catalog/user_000001f5.cat" atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
     return 0;
 }
+- (void)sendStatusMessage:(unsigned int)status toClient:(id)client { (void)status; (void)client; }
+- (void)statusMessage:(unsigned int)status forOperation:(BiometricOperation *)op { (void)status; (void)op; }
 @end
 #pragma clang diagnostic pop
 
@@ -391,6 +450,30 @@ int main(void) { @autoreleasepool {
     unsigned savesBefore = persistSaves;
     assert([w3 performLoadCatacombCommand:nil inData:loadedData] == 0 && persistSaves == savesBefore + 1);
     assert([w3 performLoadCatacombCommand:nil inData:loadedData] == 0 && persistSaves == savesBefore + 1);
+
+    /* #119-7: panel blank (ECANCELED on WAIT_FINGER) while BiometricMatchOperation stays active
+     * suspends passively, re-arms warm (wait_finger=2) on wake, and delivers matchResult. */
+    atomic_store(&matchPhase, 0);
+    atomic_store(&warmCalls, 0u);
+    atomic_store(&matchCalls, 0u);
+    lastMatchedIdentity = nil;
+    matchDoneSem = dispatch_semaphore_create(0);
+    BiometricMatchOperation *mop = [BiometricMatchOperation new];
+    mop.userID = 501;
+    mop.forUnlock = YES;
+    mop.stopOnSuccess = YES;
+    mop.client = [BiometricKitXPCExportedClientObject new];
+    dispatch_sync(commands, ^{
+        [active removeAllObjects];
+        [active addObject:mop];
+        assert([w3 performMatchCommand:mop] == 0);
+    });
+    assert(dispatch_semaphore_wait(matchDoneSem,
+        dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0);
+    /* warmCalls == 2: initial match.warm + post-panel-wake match.rewarm before recognition. */
+    assert(atomic_load(&warmCalls) == 2u && atomic_load(&matchCalls) == 1u);
+    assert(lastMatchedIdentity != nil && [lastMatchedIdentity.uuid isEqual:identity.uuid]);
+    dispatch_sync(commands, ^{ assert(!active.count); });
 
     puts("bkdm1: catalog, publication, restart, operation replacement, rollback and cancellation passed");
     return 0;

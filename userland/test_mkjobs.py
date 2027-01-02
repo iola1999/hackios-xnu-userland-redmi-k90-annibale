@@ -769,6 +769,65 @@ class JobGenerationTest(unittest.TestCase):
                 assets_bg = assets.get('LaunchEvents', {}).get('com.apple.bg.system.task', {})
                 self.assertEqual(list(assets_bg.keys()), ['com.apple.assetsd.PhotosSearchIndexing.fastpass'])
 
+                csd = plistlib.loads((dest / 'com.apple.telephonyutilities.callservicesd.plist').read_bytes())
+                self.assertIn('com.apple.callkit.callcontrollerhost', csd['MachServices'])
+                self.assertIn('com.apple.callkit.service', csd['MachServices'])
+                self.assertIn('com.apple.CTTelephonyCenter', csd['LaunchEvents'])
+                self.assertIn('com.apple.distnoted.matching', csd['LaunchEvents'])
+                self.assertIn('com.apple.mobile.keybagd.first_unlock',
+                              csd['LaunchEvents']['com.apple.notifyd.matching'])
+
+                ska = plistlib.loads((dest / 'com.apple.StatusKitAgent.plist').read_bytes())
+                self.assertIn('com.apple.StatusKit.publish', ska['MachServices'])
+                self.assertIn('com.apple.rapport.matching', ska['LaunchEvents'])
+
+                airplay = plistlib.loads((dest / 'com.apple.airplayd.plist').read_bytes())
+                self.assertIn('com.apple.coremedia.endpointmanager.xpc', airplay['MachServices'])
+
+    def test_callservicesd_statuskit_and_airplay_preservation(self):
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            worker = root / 'usr/libexec/worker'
+            worker.parent.mkdir(parents=True)
+            worker.touch()
+
+            csd_events = {
+                'com.apple.CTTelephonyCenter': {'cap': {'Name': 'kCTSettingCallCapabilitiesChangedNotification'}},
+                'com.apple.distnoted.matching': {'hist': {'Name': 'com.apple.callhistory.save.distributed.notification'}},
+                'com.apple.notifyd.matching': {'unlock': {'Notification': 'com.apple.mobile.keybagd.first_unlock'}},
+                'com.apple.xpc.activity': {'daily': {'Interval': 86400}},
+                'com.apple.iokit.matching': {'unused': {}},
+            }
+            (daemons / 'com.apple.telephonyutilities.callservicesd.plist').write_bytes(plistlib.dumps({
+                'Label': 'com.apple.telephonyutilities.callservicesd',
+                'Program': '/usr/libexec/worker',
+                'MachServices': {'com.apple.callkit.callcontrollerhost': True},
+                'LaunchEvents': csd_events,
+            }))
+            (daemons / 'com.apple.StatusKitAgent.plist').write_bytes(plistlib.dumps({
+                'Label': 'com.apple.StatusKitAgent',
+                'Program': '/usr/libexec/worker',
+                'MachServices': {'com.apple.StatusKit.publish': True},
+                'LaunchEvents': {'com.apple.rapport.matching': {'Server': {'type': 'server'}}},
+            }))
+
+            dest = Path(directory) / 'jobs'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                           check=True, stdout=subprocess.DEVNULL)
+
+            csd = plistlib.loads((dest / 'com.apple.telephonyutilities.callservicesd.plist').read_bytes())
+            self.assertEqual(set(csd['LaunchEvents']), {
+                'com.apple.CTTelephonyCenter',
+                'com.apple.distnoted.matching',
+                'com.apple.notifyd.matching',
+                'com.apple.xpc.activity',
+            })
+            ska = plistlib.loads((dest / 'com.apple.StatusKitAgent.plist').read_bytes())
+            self.assertEqual(set(ska['LaunchEvents']), {'com.apple.rapport.matching'})
+
 
 if __name__ == '__main__':
     unittest.main()

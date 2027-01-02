@@ -144,63 +144,6 @@ render_piece(void *context, size_t i)
 	}
 }
 
-static bool
-stream_copy_recording_prop(struct stream *s, CFStringRef key, CFTypeRef *value_out)
-{
-	if (key_is(key, "VideoRecordingInProgress")) {
-		pthread_mutex_lock(&s->lock);
-		bool rec = s->recording_in_progress;
-		pthread_mutex_unlock(&s->lock);
-		*value_out = CFRetain(rec ? kCFBooleanTrue : kCFBooleanFalse);
-		return true;
-	}
-	if (key_is(key, "MaximumAllowedFrameRate")) {
-		pthread_mutex_lock(&s->lock);
-		double fps = s->max_allowed_fps > 0.0 ? s->max_allowed_fps : s->max_fps;
-		pthread_mutex_unlock(&s->lock);
-		*value_out = number_f(fps);
-		return true;
-	}
-	return false;
-}
-
-static bool
-stream_set_recording_prop(struct stream *s, CFStringRef key, CFTypeRef value)
-{
-	if (key_is(key, "VideoRecordingInProgress")) {
-		bool rec = false;
-		if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
-			rec = CFBooleanGetValue(value);
-		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-			int64_t n = 0;
-			rec = CFNumberGetValue(value, kCFNumberSInt64Type, &n) && n != 0;
-		}
-		pthread_mutex_lock(&s->lock);
-		bool changed = (s->recording_in_progress != rec);
-		s->recording_in_progress = rec;
-		double fps = s->max_allowed_fps > s->max_fps ? s->max_allowed_fps : s->max_fps;
-		pthread_mutex_unlock(&s->lock);
-		if (changed) {
-			say("stream: video recording %s (pool cap %u)", rec ? "active" : "stopped",
-			    rec ? (fps >= 55.0 ? ANNIBALE_CAM_POOL_RECORD_60_CAP : ANNIBALE_CAM_POOL_RECORD_30_CAP) :
-			        ANNIBALE_CAM_POOL_STEADY_CAP);
-		}
-		return true;
-	}
-	if (key_is(key, "MaximumAllowedFrameRate")) {
-		double fps = 0.0;
-		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
-		}
-		pthread_mutex_lock(&s->lock);
-		s->max_allowed_fps = fps;
-		pthread_mutex_unlock(&s->lock);
-		say_once("stream: set", key, value);
-		return true;
-	}
-	return false;
-}
-
 static CFDictionaryRef
 pool_aux_threshold(uint32_t limit)
 {
@@ -359,6 +302,18 @@ frame_metadata(const struct isp *isp, const struct annibale_camera_frame *f, CFS
 	}
 	/* wanted on every frame, a motor or not: the photograph's reference-frame choice reads it too */
 	md_put(m, MD_FOCUSPEAKS, md_focus_peaks != NULL ? CFRetain(md_focus_peaks) : NULL);
+	return m;
+}
+
+static CFDictionaryRef
+frame_metadata_with_faces(const struct isp *isp, const struct annibale_camera_frame *f, CFStringRef port, int af_status,
+    bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid, bool face_enabled)
+{
+	CFMutableDictionaryRef m = (CFMutableDictionaryRef)frame_metadata(isp, f, port, af_status, af_locked, af_stable,
+	    focus_pos, focus_cmdid);
+	if (m != NULL && face_enabled) {
+		md_put(m, MD_FACES, CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks));
+	}
 	return m;
 }
 

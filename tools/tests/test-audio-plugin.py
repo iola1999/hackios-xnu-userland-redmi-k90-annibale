@@ -28,22 +28,27 @@ HARNESS = r'''
 #include <unistd.h>
 #include "annibale_audio.h"
 
-static uint64_t fake_ticks = 1000000;
-static bool device_available = true;
-static bool route_fails;
-static bool volume_fails;
-static int write_mode, device_writes;
-static unsigned ioctl_vol_calls, ioctl_route_calls;
-static uint32_t last_vol_below, last_vol_muted, last_route;
-static size_t last_bytes;
+static _Atomic uint64_t fake_ticks = 1000000;
+static _Atomic bool device_available = true;
+static _Atomic bool route_fails;
+static _Atomic bool volume_fails;
+static _Atomic int write_mode, device_writes;
+static _Atomic unsigned ioctl_vol_calls, ioctl_route_calls, mic_opens, mic_closes;
+static _Atomic uint32_t last_vol_below, last_vol_muted, last_route;
+static _Atomic size_t last_bytes;
 static unsigned char last_samples[64];
+static _Atomic bool concurrent_mode;
 
 static int fake_open(const char *path, int flags, ...) {
-    (void)path; (void)flags;
+    (void)flags;
     if (!device_available) { errno = ENOENT; return -1; }
+    if (!strcmp(path, "/dev/annibale-mic")) { mic_opens++; return 11; }
     return 10;
 }
-static int fake_close(int fd) { (void)fd; return 0; }
+static int fake_close(int fd) {
+    if (fd == 11) mic_closes++;
+    return 0;
+}
 static int fake_ioctl(int fd, unsigned long request, ...) {
     (void)fd;
     if (request == ANNIBALE_AUDIO_SET_VOLUME) {
@@ -92,10 +97,12 @@ static ssize_t fake_read(int fd, void *buffer, size_t count) {
 }
 static ssize_t fake_write(int fd, const void *buffer, size_t count) {
     if (fd == STDERR_FILENO) return (ssize_t)count;
-    assert(fd == 10 && count <= sizeof(last_samples));
+    assert(fd == 10);
     device_writes++;
-    last_bytes = count;
-    memcpy(last_samples, buffer, count);
+    if (!concurrent_mode && count <= sizeof(last_samples)) {
+        last_bytes = count;
+        memcpy(last_samples, buffer, count);
+    }
     if (write_mode == 1) { errno = EIO; return -1; }
     if (write_mode == 2) return 8;
     if (write_mode == 3) return 10;
@@ -129,6 +136,7 @@ static unsigned prop_note_count;
 
 static OSStatus fake_props_changed(AudioServerPlugInHostRef h, AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress *addrs) {
     (void)h;
+    if (concurrent_mode) return 0;
     for (UInt32 i = 0; i < n && prop_note_count < 32; i++) {
         prop_notes[prop_note_count].obj = obj;
         prop_notes[prop_note_count].sel = addrs[i].mSelector;
@@ -161,6 +169,29 @@ static OSStatus output(void) {
         kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL);
 }
 
+struct tsan_worker_ctx {
+    _Atomic bool stop_flag;
+};
+
+static void *tsan_io_worker(void *arg) {
+    struct tsan_worker_ctx *ctx = arg;
+    int16_t spk_buf[32 * 2], rcv_buf[32 * 2], ref_buf[32 * 2];
+    for (int i = 0; i < 64; i++) {
+        spk_buf[i] = (int16_t)(1000 + i);
+        rcv_buf[i] = (int16_t)(2000 + i);
+    }
+    while (!atomic_load_explicit(&ctx->stop_flag, memory_order_acquire)) {
+        (void)(*plugin)->DoIOOperation(plugin, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 32, NULL, spk_buf, NULL);
+        (void)(*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 32, NULL, rcv_buf, NULL);
+        (void)(*plugin)->DoIOOperation(plugin, OBJECT_SPEAKER, OBJECT_SPEAKER_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 32, NULL, ref_buf, NULL);
+        atomic_fetch_add_explicit(&fake_ticks, 32 * 400, memory_order_relaxed);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "missing_device") || !strcmp(argv[1], "late_sink_and_route_mute_recovery")) device_available = false;
@@ -182,10 +213,14 @@ int main(int argc, char **argv) {
         assert(output() != 0);
         assert(written == 6 && refused == 6 && device_writes == 0);
     } else if (!strcmp(argv[1], "clock_restart")) {
+        AudioObjectPropertyAddress ring = { kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, 0 };
+        UInt32 period = 0, psize = sizeof(period);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &ring, 0, NULL, sizeof(period), &psize, &period) == 0);
+        assert(psize == sizeof(UInt32) && period == 1920 && TIMESTAMP_PERIOD == 1920);
         Float64 sample; UInt64 host_ticks;
         UInt64 first = timestamp(&sample, &host_ticks);
-        fake_ticks += 3 * 16384 * 400;
-        assert(timestamp(&sample, &host_ticks) == first && sample == 3 * 16384);
+        fake_ticks += 3 * TIMESTAMP_PERIOD * 400;
+        assert(timestamp(&sample, &host_ticks) == first && sample == 3 * TIMESTAMP_PERIOD);
         stop(OBJECT_SPEAKER);
         fake_ticks += 12345;
         start(OBJECT_SPEAKER);
@@ -195,12 +230,12 @@ int main(int argc, char **argv) {
         Float64 sample; UInt64 host_ticks;
         UInt64 first = timestamp(&sample, &host_ticks);
         UInt64 origin = host_ticks;
-        fake_ticks += 4 * 16384 * 400 + 111;
+        fake_ticks += 4 * TIMESTAMP_PERIOD * 400 + 111;
         start(OBJECT_SPEAKER);
-        assert(timestamp(&sample, &host_ticks) == first && sample == 4 * 16384);
-        assert(host_ticks == origin + 4 * 16384 * 400);
+        assert(timestamp(&sample, &host_ticks) == first && sample == 4 * TIMESTAMP_PERIOD);
+        assert(host_ticks == origin + 4 * TIMESTAMP_PERIOD * 400);
         stop(OBJECT_SPEAKER);
-        assert(timestamp(&sample, &host_ticks) == first && sample == 4 * 16384);
+        assert(timestamp(&sample, &host_ticks) == first && sample == 4 * TIMESTAMP_PERIOD);
     } else if (!strcmp(argv[1], "speaker_statistics")) {
         assert(output() == 0 && written == 6);
         start(OBJECT_ACTUATOR);
@@ -488,6 +523,7 @@ int main(int argc, char **argv) {
         stop(OBJECT_RECEIVER);
     } else if (!strcmp(argv[1], "receiver_route_failure")) {
         assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        fake_ticks += (uint64_t)OUTPUT_HOLD_FRAMES * 400; /* Speaker hold elapsed before Receiver session */
         start(OBJECT_RECEIVER);
         unsigned routes = ioctl_route_calls, volumes = ioctl_vol_calls;
         route_fails = true;
@@ -505,9 +541,9 @@ int main(int argc, char **argv) {
         assert(ioctl_route_calls == routes + 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         assert(ioctl_vol_calls == volumes + 1 && last_vol_muted == 1);
     } else if (!strcmp(argv[1], "element_boundaries")) {
-        /* Device_Receiver_Aspen probes output elements 1, 2, 4 ('pspk' duplicate speaker port) and 5 ('phac').
-         * None of those may exist; only main (0) and receiver ('prec', element 3) output volume/mute exist. */
-        const UInt32 bad_receiver_elems[] = { 1, 2, 4, 5, 99 };
+        /* Device_Receiver_Aspen probes output elements 1, 2 and 4 ('pspk' duplicate speaker port), which
+         * must stay absent, while main (0), receiver ('prec', element 3) and HAC ('phac', element 5) exist. */
+        const UInt32 bad_receiver_elems[] = { 1, 2, 4, 99 };
         const UInt32 out_sels[] = {
             kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar,
             PROP_VIRTUAL_MASTER_VOL, kAudioDevicePropertyVolumeDecibels,
@@ -595,6 +631,29 @@ int main(int argc, char **argv) {
         assert(prop_notes[0].obj == OBJECT_RECEIVER_MUTE && prop_notes[0].sel == kAudioBooleanControlPropertyValue && prop_notes[0].elem == 0);
         assert(prop_notes[1].obj == OBJECT_RECEIVER && prop_notes[1].sel == kAudioDevicePropertyMute && prop_notes[1].elem == 0);
         assert(prop_notes[2].obj == OBJECT_RECEIVER && prop_notes[2].sel == kAudioDevicePropertyMute && prop_notes[2].elem == 3);
+
+        /* Element 5 ('phac', HAC) exposes independent volume/mute/range without clobbering element 3 ('prec'). */
+        AudioObjectPropertyAddress rx_range_e5 = { kAudioDevicePropertyVolumeRangeDecibels, kAudioObjectPropertyScopeOutput, 5 };
+        AudioObjectPropertyAddress rx_mute_e5 = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 5 };
+        AudioObjectPropertyAddress rx_vold_e5 = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 5 };
+        size = sizeof(range);
+        assert((*plugin)->HasProperty(plugin, OBJECT_RECEIVER, 1, &rx_range_e5));
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_range_e5, 0, NULL, sizeof(range), &size, &range) == 0);
+        assert(range.mMinimum == -48.0 && range.mMaximum == 0.0);
+        u = 99;
+        size = sizeof(u);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e5, 0, NULL, sizeof(u), &size, &u) == 0 && u == 1);
+        /* Unmute 'prec' (element 3), then mute+attenuate 'phac' (element 5): 'prec' stays unmuted at 0.50 (-24 dB). */
+        u = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e3, 0, NULL, sizeof(u), &u) == 0);
+        Float32 minus12 = -12.0f;
+        prop_note_count = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_vold_e5, 0, NULL, sizeof(minus12), &minus12) == 0);
+        assert(prop_note_count == 3 && prop_notes[0].obj == OBJECT_RECEIVER && prop_notes[0].elem == 5);
+        size = sizeof(f);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_volm_e0, 0, NULL, sizeof(f), &size, &f) == 0 && f == 0.50f);
+        size = sizeof(u);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e0, 0, NULL, sizeof(u), &size, &u) == 0 && u == 0);
     } else if (!strcmp(argv[1], "codec_siri_16k_rate_switch")) {
         /* VirtualAudio intersects 'nsr#' on OBJECT_CODEC with 'sfma'/'pfta' on OBJECT_CODEC_INPUT,
          * switches Borealis ('vspd') to 16 kHz when idle, and switches back to 48 kHz when shared. */
@@ -660,12 +719,12 @@ int main(int argc, char **argv) {
         UInt64 c_ticks = 0, s_ticks = 0, c_seed1 = 0, c_seed2 = 0;
         assert((*plugin)->GetZeroTimeStamp(plugin, OBJECT_CODEC, 1, &c_sample, &c_ticks, &c_seed1) == 0);
         UInt64 c_origin = c_ticks;
-        fake_ticks += (UInt64)3 * 16384 * 400; /* 3 periods at 48 kHz == 1 period at 16 kHz */
+        fake_ticks += (UInt64)3 * TIMESTAMP_PERIOD * 400; /* 3 periods at 48 kHz == 1 period at 16 kHz */
         assert((*plugin)->GetZeroTimeStamp(plugin, OBJECT_CODEC, 1, &c_sample, &c_ticks, &c_seed2) == 0);
-        assert(c_seed2 == c_seed1 && c_sample == 16384.0 && c_ticks == c_origin + (UInt64)16384 * 1200);
+        assert(c_seed2 == c_seed1 && c_sample == (Float64)TIMESTAMP_PERIOD && c_ticks == c_origin + (UInt64)TIMESTAMP_PERIOD * 1200);
         s_sample = -1;
         timestamp(&s_sample, &s_ticks);
-        assert(s_sample == 3.0 * 16384.0);
+        assert(s_sample == 3.0 * (Float64)TIMESTAMP_PERIOD);
 
         /* 3:1 decimation with partial non-multiple kernel read() remainder preserved across I/O cycles. */
         const int16_t raw9[9] = { 300, 600, 900, 1200, 1500, 1800, -300, -600, -900 };
@@ -848,6 +907,7 @@ int main(int argc, char **argv) {
         assert(output() == 0 && device_writes == 1);
 
         /* Route switch failure invalidates route; mute toggled via OBJECT_SPEAKER_MUTE while invalidated syncs on Speaker recovery. */
+        fake_ticks += (uint64_t)OUTPUT_HOLD_FRAMES * 400;
         start(OBJECT_RECEIVER);
         route_fails = true;
         assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
@@ -859,6 +919,165 @@ int main(int argc, char **argv) {
         route_fails = false;
         assert(output() == 0 && device_writes == 2 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
         assert(ioctl_vol_calls == vol_before + 1 && last_vol_muted == 0);
+    } else if (!strcmp(argv[1], "play_and_record_hac_and_loopback")) {
+        /* Simulate PlayAndRecord -> Receiver activation (unmute 'prec' elem 3, mute 'phac' elem 5,
+         * toggle 'sact' with PropertiesChanged, open /dev/annibale-mic on Codec, and drain VPIO reference loopback). */
+        AudioObjectPropertyAddress active = { kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress rx_mute_e3 = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 3 };
+        AudioObjectPropertyAddress rx_vold_e3 = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 3 };
+        AudioObjectPropertyAddress rx_mute_e5 = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 5 };
+        AudioObjectPropertyAddress rx_vold_e5 = { kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 5 };
+        AudioObjectPropertyAddress ssrc = { kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, 0 };
+
+        UInt32 off = 0, on = 1;
+        prop_note_count = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC_INPUT, 1, &active, 0, NULL, sizeof(off), &off) == 0);
+        assert(prop_note_count == 1 && prop_notes[0].obj == OBJECT_CODEC_INPUT && prop_notes[0].sel == kAudioStreamPropertyIsActive);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC_INPUT, 1, &active, 0, NULL, sizeof(off), &off) == 0);
+        assert(prop_note_count == 1);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC_INPUT, 1, &active, 0, NULL, sizeof(on), &on) == 0);
+        assert(prop_note_count == 2 && prop_notes[1].obj == OBJECT_CODEC_INPUT && prop_notes[1].sel == kAudioStreamPropertyIsActive);
+
+        const UInt32 four[4] = { 'imic', 'smic', 'fmic', 'lmic' };
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
+        Float32 call_db = -6.0f, hac_db = -18.0f;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_vold_e3, 0, NULL, sizeof(call_db), &call_db) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e3, 0, NULL, sizeof(off), &off) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_vold_e5, 0, NULL, sizeof(hac_db), &hac_db) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e5, 0, NULL, sizeof(on), &on) == 0);
+
+        /* Deactivate Speaker output while keeping Speaker device running for OBJECT_SPEAKER_INPUT reference tap. */
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(off), &off) == 0);
+        assert(mic_opens == 0);
+        start(OBJECT_RECEIVER);
+        /* Because Speaker's output stream is inactive, start(OBJECT_RECEIVER) immediately selects RECEIVER and unmuted -6 dB. */
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && last_vol_below == 48 && last_vol_muted == 0);
+        /* Accessibility HAC mode: muting element 3 and unmuting element 5 switches kernel receiver volume to hac_db (-18 dB). */
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e3, 0, NULL, sizeof(on), &on) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e5, 0, NULL, sizeof(off), &off) == 0);
+        assert(last_vol_below == 144 && last_vol_muted == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e5, 0, NULL, sizeof(on), &on) == 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_RECEIVER, 1, &rx_mute_e3, 0, NULL, sizeof(off), &off) == 0);
+        assert(last_vol_below == 48 && last_vol_muted == 0);
+
+        start(OBJECT_CODEC);
+        assert(mic_opens == 1);
+        mic_has_samples = true;
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        int16_t ref_out[8 * 2];
+        memset(ref_out, 0x77, sizeof(ref_out));
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_SPEAKER, OBJECT_SPEAKER_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 8, NULL, ref_out, NULL) == 0);
+        assert(!memcmp(ref_out, pcm, sizeof(pcm)));
+        assert(ref_out[12] == 0 && ref_out[13] == 0 && ref_out[14] == 0 && ref_out[15] == 0);
+
+        /* Overrun eviction (#1303): writing 8192 frames of 111 then 512 frames of 2222 retains the newest 512 frames. */
+        static int16_t old_blk[512 * 2], new_blk[512 * 2], read_blk[512 * 2];
+        for (int i = 0; i < 512 * 2; i++) { old_blk[i] = 111; new_blk[i] = 2222; }
+        concurrent_mode = true;
+        for (int b = 0; b < 16; b++) {
+            assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+                kAudioServerPlugInIOOperationWriteMix, 512, NULL, old_blk, NULL) == 0);
+        }
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 512, NULL, new_blk, NULL) == 0);
+        for (int b = 0; b < 15; b++) {
+            assert((*plugin)->DoIOOperation(plugin, OBJECT_SPEAKER, OBJECT_SPEAKER_INPUT, 1,
+                kAudioServerPlugInIOOperationReadInput, 512, NULL, read_blk, NULL) == 0);
+            assert(read_blk[0] == 111 && read_blk[512 * 2 - 1] == 111);
+        }
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_SPEAKER, OBJECT_SPEAKER_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 512, NULL, read_blk, NULL) == 0);
+        assert(read_blk[0] == 2222 && read_blk[512 * 2 - 1] == 2222);
+        concurrent_mode = false;
+
+        int16_t mic_out[3 * 4];
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_CODEC, OBJECT_CODEC_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 3, NULL, mic_out, NULL) == 0);
+        assert(mic_out[0] == 1000 && mic_out[4] == -2000 && mic_out[8] == 3000);
+        stop(OBJECT_CODEC);
+        assert(mic_closes == 1);
+        stop(OBJECT_RECEIVER);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_OUTPUT, 1, &active, 0, NULL, sizeof(on), &on) == 0);
+    } else if (!strcmp(argv[1], "dual_output_route_arbitration")) {
+        /* 1. Sole Receiver StartIO pre-switches to RECEIVER on control thread. */
+        stop(OBJECT_SPEAKER);
+        start(OBJECT_RECEIVER);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        stop(OBJECT_RECEIVER);
+        start(OBJECT_SPEAKER);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+
+        /* 2. Concurrent active Speaker + silent Receiver tail (#95): silent Receiver neither steals route nor writes silence. */
+        int16_t silence[12] = { 0 };
+        start(OBJECT_RECEIVER);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && device_writes == 1);
+        /* Silent Speaker buffer while Receiver holds route is dropped without stealing route. */
+        unsigned routes_before = ioctl_route_calls;
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, silence, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER && ioctl_route_calls == routes_before && device_writes == 1);
+        /* Non-silent Speaker buffer switches route to SPEAKER; subsequent silent OR non-silent Receiver buffers (#91) do not thrash back. */
+        assert(output() == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && ioctl_route_calls == routes_before + 1 && device_writes == 2);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, silence, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && ioctl_route_calls == routes_before + 1 && device_writes == 2);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && ioctl_route_calls == routes_before + 1 && device_writes == 2);
+        stop(OBJECT_RECEIVER);
+
+        /* 3. Active incoming-call ringtone (#91 / #1303): StartIO(OBJECT_RECEIVER) while Speaker is actively
+         * playing keeps speaker_hold intact so Receiver's first WriteMix causes 0 route switches. */
+        assert(output() == 0 && last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER);
+        routes_before = ioctl_route_calls;
+        int writes_before = device_writes;
+        start(OBJECT_RECEIVER);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && ioctl_route_calls == routes_before && device_writes == writes_before);
+        stop(OBJECT_RECEIVER);
+
+        /* 4. Once Speaker hold elapses, Receiver claims route; stopping Receiver while Speaker runs restores SPEAKER. */
+        fake_ticks += (uint64_t)OUTPUT_HOLD_FRAMES * 400;
+        start(OBJECT_RECEIVER);
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_RECEIVER, OBJECT_RECEIVER_OUTPUT, 1,
+            kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        routes_before = ioctl_route_calls;
+        stop(OBJECT_RECEIVER);
+        assert(last_route == ANNIBALE_AUDIO_ROUTE_SPEAKER && ioctl_route_calls == routes_before + 1);
+    } else if (!strcmp(argv[1], "concurrent_tsan_stress")) {
+        concurrent_mode = true;
+        AudioObjectPropertyAddress active = { kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioObjectPropertyAddress going = { kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, 0 };
+        struct tsan_worker_ctx ctx = { .stop_flag = false };
+        pthread_t th;
+        start(OBJECT_RECEIVER);
+        assert(pthread_create(&th, NULL, tsan_io_worker, &ctx) == 0);
+        for (int iter = 0; iter < 60; iter++) {
+            UInt32 flag = (iter & 1) ? 0u : 1u, rval = 0, sz = sizeof(rval);
+            assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_INPUT, 1, &active, 0, NULL, sizeof(flag), &flag) == 0);
+            assert((*plugin)->GetPropertyData(plugin, OBJECT_SPEAKER, 1, &going, 0, NULL, sizeof(rval), &sz, &rval) == 0);
+            if ((iter % 3) == 0) {
+                stop(OBJECT_RECEIVER);
+                start(OBJECT_RECEIVER);
+            }
+            if ((iter % 5) == 0) {
+                stop(OBJECT_SPEAKER);
+                start(OBJECT_SPEAKER);
+            }
+        }
+        UInt32 on = 1;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_SPEAKER_INPUT, 1, &active, 0, NULL, sizeof(on), &on) == 0);
+        atomic_store_explicit(&ctx.stop_flag, true, memory_order_release);
+        assert(pthread_join(th, NULL) == 0);
+        stop(OBJECT_RECEIVER);
+        concurrent_mode = false;
     } else return 2;
     stop(OBJECT_SPEAKER);
     puts("audio plugin case passed");
@@ -885,6 +1104,12 @@ class AudioPluginTest(unittest.TestCase):
                         '-I', str(ROOT / 'userland/src/services'), '-framework', 'CoreFoundation',
                         str(harness), '-o', str(cls.binary)], check=True)
 
+        cls.tsan_binary = cls.directory / 'audio-plugin-host-tsan'
+        subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-O1', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=thread', '-fno-omit-frame-pointer',
+                        '-I', str(ROOT / 'userland/src/services'), '-framework', 'CoreFoundation',
+                        str(harness), '-o', str(cls.tsan_binary)], check=True)
+
     def test_production_interface(self):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
@@ -892,10 +1117,17 @@ class AudioPluginTest(unittest.TestCase):
                  'receiver_route', 'inactive_streams', 'route_controls', 'receiver_route_failure',
                  'element_boundaries', 'codec_siri_16k_rate_switch',
                  'diagnostic_visibility', 'mute_controls_and_partial_list', 'volume_nan_and_inf_bounds',
-                 'late_sink_and_route_mute_recovery')
+                 'late_sink_and_route_mute_recovery', 'play_and_record_hac_and_loopback',
+                 'dual_output_route_arbitration', 'concurrent_tsan_stress')
         for case in cases:
             with self.subTest(case=case):
-                result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)
+                result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_thread_sanitizer_concurrency(self):
+        for case in ('play_and_record_hac_and_loopback', 'dual_output_route_arbitration', 'concurrent_tsan_stress'):
+            with self.subTest(case=case):
+                result = subprocess.run([str(self.tsan_binary), case], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

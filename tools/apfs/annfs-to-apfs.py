@@ -36,6 +36,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -143,6 +144,59 @@ def apfsck():
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def seed_sensors_into_empty(serial, empty, work):
+    """Copy Android /vendor/etc/sensors, /odm/etc/sensors and /mnt/vendor/persist/sensors into empty/annibale/."""
+    has_trees = su(serial,
+                   'test -f /vendor/etc/sensors/sns_reg_config && '
+                   'test -f /odm/etc/sensors/config/json.lst && '
+                   'test -d /mnt/vendor/persist/sensors && echo yes || echo no') == 'yes'
+    if not has_trees:
+        return
+    local_tar = os.path.join(work, 'sensors.tar')
+    su(serial, 'tar -cf %s -C / vendor/etc/sensors odm/etc/sensors mnt/vendor/persist/sensors' % PHONE_TMP)
+    want = phone_sha(serial, PHONE_TMP)
+    adb(serial, 'pull', PHONE_TMP, local_tar)
+    su(serial, 'rm -f %s' % PHONE_TMP)
+    if sha256(local_tar) != want:
+        die('%s differs from what the phone read' % local_tar)
+    ann_root = os.path.join(empty, 'annibale')
+    os.makedirs(ann_root, mode=0o755, exist_ok=True)
+    seeded = 0
+    with tarfile.open(local_tar, 'r:*') as tf:
+        members = tf.getmembers()
+        if len(members) > 4096:
+            die('sensor archive exceeds 4096 entries')
+        for m in members:
+            rel = m.name.strip().lstrip('./').rstrip('/')
+            if rel.startswith('mnt/vendor/persist/'):
+                rel = rel[len('mnt/vendor/'):]
+            parts = rel.split('/')
+            if parts and parts[-1].startswith('._'):
+                continue
+            if not rel or m.name.startswith('/') or any(p in ('', '.', '..') for p in parts):
+                die('invalid path in phone sensor archive: %r' % m.name)
+            if not (rel in ('vendor', 'vendor/etc', 'vendor/etc/sensors',
+                            'odm', 'odm/etc', 'odm/etc/sensors',
+                            'persist', 'persist/sensors') or
+                    rel.startswith(('vendor/etc/sensors/', 'odm/etc/sensors/', 'persist/sensors/'))):
+                die('unexpected path in phone sensor archive: %r' % rel)
+            dest = os.path.join(ann_root, *parts)
+            if m.isdir():
+                os.makedirs(dest, mode=0o755, exist_ok=True)
+            elif m.isfile():
+                if m.size < 0 or m.size > MIB:
+                    die('sensor file out of range: %r' % rel)
+                os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+                fobj = tf.extractfile(m)
+                data = fobj.read() if fobj is not None else b''
+                with open(dest, 'wb') as out:
+                    out.write(data)
+                os.chmod(dest, 0o644)
+                seeded += 1
+    os.unlink(local_tar)
+    print('annfs-to-apfs: seeded %d Android sensor config/calibration files into Data/annibale' % seeded, flush=True)
+
+
 def convert(serial, dev, size, tail_bytes, backup_dir, empty_volume):
     magic = su(serial, 'dd if=%s bs=4096 count=1 2>/dev/null | od -An -c -j32 -N4' % dev).split()
     if magic == ['N', 'X', 'S', 'B'] and not empty_volume:
@@ -170,6 +224,8 @@ def convert(serial, dev, size, tail_bytes, backup_dir, empty_volume):
     os.makedirs(empty)
     # Keep the Data volume root traversable under restrictive host umasks.
     os.chmod(empty, 0o755)
+    if empty_volume:
+        seed_sensors_into_empty(serial, empty, work)
     blocks = (size - tail_bytes) // 4096
     subprocess.run([sys.executable, os.path.join(HERE, 'mkapfs.py'), '-o', image, '--blocks', str(blocks),
                     'Data=%s,role=data' % empty], check=True)

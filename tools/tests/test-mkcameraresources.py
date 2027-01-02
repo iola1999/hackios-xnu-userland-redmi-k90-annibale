@@ -22,6 +22,7 @@ H18_ANE_KEYS = (
     "livePhotoVitalityScoringSupported",
     "ZeroShutterLagSupported",
     "IrisVideoStabilizationSupported",
+    "MultiCamSupported",
 )
 V57_DIR = ROOT / "ios26/rootfs/System/Library/PrivateFrameworks/CMCapture.framework/V57"
 
@@ -58,6 +59,7 @@ class MkCameraResourcesTest(unittest.TestCase):
                     "IrisSupported": True,
                     "ZeroShutterLagSupported": True,
                     "IrisVideoStabilizationSupported": True,
+                    "MultiCamSupported": True,
                 },
                 "1080p30": {
                     "Width": 1920,

@@ -134,7 +134,7 @@ static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera
  * statistics of.
  */
 enum { MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_FRAME_RATE, MD_ZOOM, MD_AFSTATUS, MD_AFLOCKED,
-    MD_FOCUSPOS, MD_FOCUSCMDID, MD_AFSTABLE, MD_FOCUSPEAKS, MD_KEYS };
+    MD_FOCUSPOS, MD_FOCUSCMDID, MD_AFSTABLE, MD_FOCUSPEAKS, MD_FACES, MD_KEYS };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
@@ -142,6 +142,7 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_AFStatus", "kFigCaptureStreamMetadata_AFLocked",
 	"kFigCaptureStreamMetadata_CurrentFocusPosition", "kFigCaptureStreamMetadata_FocusNowCommandID",
 	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
+	"kFigFaceDetectionMetadataArray",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -479,7 +480,7 @@ struct stream {
 	bool            worker_started;
 	int             torch;
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
-	bool            still_flash_wanted, still_redeye_wanted, flash_lit, recording_in_progress;
+	bool            still_flash_wanted, still_redeye_wanted, flash_lit, recording_in_progress, face_enabled;
 	float           last_lux, last_cct;
 	uint64_t        frames, stills_given;
 };
@@ -524,10 +525,6 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "SensorRawOutputBufferPoolRequirements")) {
 		pthread_mutex_lock(&s->lock);
 		value = stream_raw_pool_requirements(s);
-		pthread_mutex_unlock(&s->lock);
-	} else if (key_is(key, "FaceDetectionConfiguration")) {
-		pthread_mutex_lock(&s->lock);
-		value = s->face_config != NULL ? CFRetain(s->face_config) : new_dict();
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
 		value = CFStringCreateWithCString(NULL, s->camera->unique_id, kCFStringEncodingUTF8);
@@ -965,15 +962,6 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		pthread_mutex_unlock(&s->lock);
 		say_value("stream: a photograph asked for", key, value);
-		return 0;
-	}
-	if (key_is(key, "FaceDetectionConfiguration")) {
-		pthread_mutex_lock(&s->lock);
-		if (s->face_config != NULL) {
-			CFRelease(s->face_config);
-		}
-		s->face_config = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
-		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||

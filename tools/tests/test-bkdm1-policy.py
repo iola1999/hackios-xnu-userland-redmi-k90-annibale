@@ -260,12 +260,33 @@ static void test_catalog_flags_and_uuid_sync(void)
     assert(!bkdm1_catacomb_uuid_needs_persist(true, ua, NULL));
 }
 
+static void test_wait_errno_classification(void)
+{
+    const int eto = 60, eintr = 4, ecanc = 89, eio = 5, enxio = 6;
+
+    /* Timeout / EINTR while active -> retry immediately. */
+    assert(bkdm1_classify_wait_errno(eto, true, eto, eintr, ecanc) == kBKWaitActionRetry);
+    assert(bkdm1_classify_wait_errno(eintr, true, eto, eintr, ecanc) == kBKWaitActionRetry);
+
+    /* Panel blank (ECANCELED) while BiometricMatchOperation remains active -> suspend & re-arm on wake. */
+    assert(bkdm1_classify_wait_errno(ecanc, true, eto, eintr, ecanc) == kBKWaitActionSuspend);
+
+    /* Operation superseded/cancelled (_activeSeq != seq) -> abort cleanly regardless of errno. */
+    assert(bkdm1_classify_wait_errno(ecanc, false, eto, eintr, ecanc) == kBKWaitActionAbort);
+    assert(bkdm1_classify_wait_errno(eto, false, eto, eintr, ecanc) == kBKWaitActionAbort);
+
+    /* Unrecoverable device errors while active -> abort and retire _currentOp on cmdDispatchQueue. */
+    assert(bkdm1_classify_wait_errno(eio, true, eto, eintr, ecanc) == kBKWaitActionAbort);
+    assert(bkdm1_classify_wait_errno(enxio, true, eto, eintr, ecanc) == kBKWaitActionAbort);
+}
+
 int main(void)
 {
     test_sks_lockout_state();
     test_enroll_rollback_authorization();
     test_catalog_flags_and_uuid_sync();
-    printf("bkdm1_policy: all SKS lockout, rollback, catalog clear, and pbioc sync tests passed\n");
+    test_wait_errno_classification();
+    printf("bkdm1_policy: all SKS lockout, rollback, catalog clear, pbioc, and wait-errno tests passed\n");
     return 0;
 }
 '''

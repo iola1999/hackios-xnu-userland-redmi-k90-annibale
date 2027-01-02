@@ -763,6 +763,7 @@ struct iris_av1_walk {
 	bool has_frame;
 	bool show_frame;
 	bool reduced_still;
+	size_t leading_td_bytes;
 	const uint8_t *seq_hdr;
 	size_t seq_hdr_len;
 };
@@ -774,6 +775,7 @@ iris_av1_walk_obus(const uint8_t *p, size_t n, bool init_reduced_still, struct i
 	struct iris_av1_walk w;
 	memset(&w, 0, sizeof(w));
 	w.reduced_still = init_reduced_still;
+	bool seen_non_td = false;
 	size_t at = 0u;
 	while (at < n) {
 		uint8_t hdr = p[at++];
@@ -812,6 +814,11 @@ iris_av1_walk_obus(const uint8_t *p, size_t n, bool init_reduced_still, struct i
 			}
 		}
 		at += (size_t)obu_sz;
+		if (!seen_non_td && type == 2u) {
+			w.leading_td_bytes = at;
+		} else {
+			seen_non_td = true;
+		}
 	}
 	if (out != NULL) *out = w;
 	return at == n;
@@ -921,9 +928,13 @@ iris_validate_av1c(const uint8_t *data, size_t len, int32_t width, int32_t heigh
 	if (obu_len > cap) return IRIS_CFG_BAD_DATA;
 	struct iris_av1_walk cw;
 	memset(&cw, 0, sizeof(cw));
+	size_t clean_len = 0u;
 	if (obu_len > 0u) {
 		if (!iris_av1_walk_obus(data + 4u, obu_len, false, &cw)) return IRIS_CFG_BAD_DATA;
-		if (out_obus != NULL) memcpy(out_obus, data + 4u, obu_len);
+		clean_len = obu_len - cw.leading_td_bytes;
+		if (out_obus != NULL && clean_len > 0u) {
+			memcpy(out_obus, data + 4u + cw.leading_td_bytes, clean_len);
+		}
 		if (cw.seq_hdr != NULL && cw.seq_hdr_len > 0u) {
 			iris_av1_parse_seq_color(cw.seq_hdr, cw.seq_hdr_len,
 			    &fmt->full_range, &fmt->has_color_signal);
@@ -933,7 +944,7 @@ iris_validate_av1c(const uint8_t *data, size_t len, int32_t width, int32_t heigh
 	fmt->reduced_still = cw.reduced_still;
 	fmt->coded_width = ((uint32_t)width + 15u) & ~15u;
 	fmt->coded_height = ((uint32_t)height + 15u) & ~15u;
-	*out_obus_len = obu_len;
+	*out_obus_len = clean_len;
 	return IRIS_CFG_OK;
 }
 
@@ -960,6 +971,106 @@ iris_calc_surface_attrs(uint32_t width, uint32_t height, uint32_t coded_width,
 	a.extended_bottom = scanlines > height ? (scanlines - height) : 0u;
 	a.extended_right = coded_stride > active_stride ? (want_w - width) : 0u;
 	return a;
+}
+
+static OSStatus
+iris_set_session_pixel_buffer_attrs(VTDecoderSessionRef session, CMVideoDimensions dims,
+    const struct iris_parsed_format *parsed)
+{
+	int32_t fmt_val = (parsed->bit_depth == 10u) ?
+	    (int32_t)(parsed->full_range ? 0x78663230u /* 'xf20' */ : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) :
+	    (int32_t)(parsed->full_range ? 0x34323066u /* '420f' */ : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+	struct iris_surface_attrs sa = iris_calc_surface_attrs((uint32_t)dims.width, (uint32_t)dims.height,
+	    parsed->coded_width, parsed->coded_height, parsed->bit_depth);
+	int32_t w_val = dims.width, h_val = dims.height;
+	int32_t bpr_val = (int32_t)sa.bytes_per_row_align, plane_val = (int32_t)sa.plane_align;
+	int32_t alloc_val = (int32_t)sa.allocation_bytes;
+	int32_t ext_b_val = (int32_t)sa.extended_bottom, ext_r_val = (int32_t)sa.extended_right;
+	CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt_val);
+	CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &w_val);
+	CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &h_val);
+	CFNumberRef cf_bpr = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bpr_val);
+	CFNumberRef cf_plane = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &plane_val);
+	CFNumberRef cf_alloc = sa.allocation_bytes ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &alloc_val) : NULL;
+	CFNumberRef cf_ext_b = sa.extended_bottom ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ext_b_val) : NULL;
+	CFNumberRef cf_ext_r = sa.extended_right ? CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &ext_r_val) : NULL;
+	const void *ikeys[] = { CFSTR("IOSurfaceAllocSize") };
+	const void *ivals[] = { cf_alloc };
+	CFDictionaryRef iosurf_props = CFDictionaryCreate(kCFAllocatorDefault,
+	    cf_alloc ? ikeys : NULL, cf_alloc ? ivals : NULL, cf_alloc ? 1 : 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	const void *pkeys[8] = {
+		kCVPixelBufferPixelFormatTypeKey,
+		kCVPixelBufferWidthKey,
+		kCVPixelBufferHeightKey,
+		CFSTR("BytesPerRowAlignment"),
+		CFSTR("PlaneAlignment"),
+		kCVPixelBufferIOSurfacePropertiesKey,
+		NULL, NULL,
+	};
+	const void *pvals[8] = { cf_fmt, cf_w, cf_h, cf_bpr, cf_plane, iosurf_props, NULL, NULL };
+	CFIndex pcount = 6;
+	if (cf_ext_b != NULL) { pkeys[pcount] = CFSTR("ExtendedPixelsBottom"); pvals[pcount] = cf_ext_b; pcount++; }
+	if (cf_ext_r != NULL) { pkeys[pcount] = CFSTR("ExtendedPixelsRight"); pvals[pcount] = cf_ext_r; pcount++; }
+	CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, pkeys, pvals, pcount,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	OSStatus attr_err = VTDecoderSessionSetPixelBufferAttributes(session, pb_attrs);
+	if (pb_attrs) CFRelease(pb_attrs);
+	if (iosurf_props) CFRelease(iosurf_props);
+	if (cf_ext_r) CFRelease(cf_ext_r);
+	if (cf_ext_b) CFRelease(cf_ext_b);
+	if (cf_alloc) CFRelease(cf_alloc);
+	if (cf_plane) CFRelease(cf_plane);
+	if (cf_bpr) CFRelease(cf_bpr);
+	if (cf_h) CFRelease(cf_h);
+	if (cf_w) CFRelease(cf_w);
+	if (cf_fmt) CFRelease(cf_fmt);
+	return attr_err;
+}
+
+/* A NULL destination measures the converted sample, using the same NAL boundaries and limit. */
+static bool
+iris_convert_sample_to_annexb(const uint8_t *src, size_t src_len, uint8_t nal_len_size,
+    const uint8_t *prefix, size_t prefix_len, uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+	if (src == NULL || src_len == 0 || (nal_len_size != 1u && nal_len_size != 2u && nal_len_size != 4u)) {
+		return false;
+	}
+	if (prefix_len > dst_cap) {
+		return false;
+	}
+	size_t w = 0;
+	if (prefix != NULL && prefix_len > 0) {
+		if (dst != NULL) {
+			memcpy(dst, prefix, prefix_len);
+		}
+		w = prefix_len;
+	}
+	size_t off = 0;
+	size_t nal_count = 0;
+	while (off < src_len) {
+		if (off + nal_len_size > src_len) {
+			return false;
+		}
+		uint32_t nlen = 0;
+		for (uint8_t b = 0; b < nal_len_size; b++) {
+			nlen = (nlen << 8) | src[off + b];
+		}
+		off += nal_len_size;
+		if (nlen == 0 || off + nlen > src_len) {
+			return false;
+		}
+		if (!iris_append_annexb_nal(dst, dst_cap, &w, src + off, nlen)) {
+			return false;
+		}
+		off += nlen;
+		nal_count++;
+	}
+	if (nal_count == 0) {
+		return false;
+	}
+	*out_len = w;
+	return true;
 }
 
 #ifdef IRIS_VT_HOST_TEST
