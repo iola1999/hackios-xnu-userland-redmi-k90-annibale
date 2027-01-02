@@ -212,6 +212,26 @@ int main(int argc, char **argv) {
    rwa_texture_destroy(t10);
    rwa_texture_destroy(y10);
    rwa_texture_destroy(uv10);
+   /* 8-bit 4:4:4 biplanar ('444f'): plane 1 is full size and sets format 503. */
+   s10.pixel_format = 10;
+   s10.width = 32;
+   s10.height = 16;
+   struct rwa_texture *y444 = rwa_texture_create(d, &s10, why, sizeof why);
+   CHECK(y444);
+   s10.pixel_format = 30;
+   struct rwa_texture *uv444 = rwa_texture_create(d, &s10, why, sizeof why);
+   CHECK(uv444);
+   struct rwa_texture *t444 = rwa_texture_combine_yuv(y444, uv444, true, 6, why, sizeof why);
+   CHECK(t444 && t444->shape.pixel_format == 503 && t444->yuv_full_range && !t444->yuv_bt709);
+   CHECK(!rwa_texture_combine_yuv(y444, uv444, true, 99, why, sizeof why));
+   struct rwa_texture *textures444[] = {t444, y444};
+   struct rwa_bindings bindings444 = {.textures = textures444, .texture_count = 2};
+   struct rwa_yuv_key key444;
+   CHECK(yuv_key_for(&cs->info, &bindings444, NULL, 0, &key444, why, sizeof why));
+   CHECK(key444.mask == 1 && key444.p010 == 0 && key444.full_range == 1 && key444.uv_slot[0] == 2);
+   rwa_texture_destroy(t444);
+   rwa_texture_destroy(y444);
+   rwa_texture_destroy(uv444);
    CHECK(!rwa_texture_combine_yuv(y, uv, false, 99, why, sizeof why));
    CHECK(!rwa_texture_view(t, 10, 0, 1, why, sizeof why));
    unsigned level = 0;
