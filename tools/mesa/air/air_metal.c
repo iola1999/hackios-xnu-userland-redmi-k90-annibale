@@ -657,6 +657,19 @@ rwa_buffer_size(struct rwa_buffer *buffer)
    return buffer->size;
 }
 
+uint64_t
+rwa_buffer_gpu_address(struct rwa_buffer *buffer)
+{
+   if (!buffer || !buffer->device)
+      return 0;
+   if (buffer->device->software)
+      return (uint64_t)(uintptr_t)buffer->map;
+   struct pipe_screen *screen = buffer->device->screen;
+   if (!screen || !screen->resource_get_address || !buffer->res)
+      return 0;
+   return screen->resource_get_address(screen, buffer->res);
+}
+
 void
 rwa_buffer_destroy(struct rwa_buffer *buffer)
 {

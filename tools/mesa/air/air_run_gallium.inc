@@ -94,6 +94,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool software)
     */
    static const nir_lower_compute_system_values_options cs_options = { 0 };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
+   if (software && nir->options &&
+       !(nir->options->lower_int64_options & nir_lower_imul_high64)) {
+      const nir_shader_compiler_options *saved = nir->options;
+      nir_shader_compiler_options opts = *saved;
+      opts.lower_int64_options |= nir_lower_imul_high64;
+      nir->options = &opts;
+      NIR_PASS(_, nir, nir_lower_int64);
+      nir->options = saved;
+   }
    /*
     * ir3 needs nir_lower_io_use_interpolated_input_intrinsics. Without it every varying
     * was FLAT on the Adreno while softpipe interpolated it. Mesa's own comment on the

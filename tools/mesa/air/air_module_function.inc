@@ -72,11 +72,13 @@ type_of_id(struct reader *r, unsigned id)
    return NULL;
 }
 
+/* Cap decoded alignment at 2^29 so 32-bit shifts never overflow on LLVM 15+
+ * MaxAlignmentExponent=32 (encoded value 33) and NIR align_mul stays positive.
+ */
 static unsigned
-decode_align(uint64_t v)
+decode_alloca_align(uint64_t v)
 {
-   unsigned log2 = v & 31;
-   return log2 ? 1u << (log2 - 1) : 0;
+   return (v >> 8) ? (1u << 29) : decode_align(v & 31);
 }
 
 static const struct air_type *
@@ -418,7 +420,7 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       in = new_inst(r, AIR_OP_ALLOCA, pointer_to(r, allocated, as), 1);
       in->aux_type = allocated;
       in->operand_ids[0] = size; /* absolute, unlike other operands */
-      in->align = ((align & 31) | ((align >> 8) << 5)) ? 1u << (((align & 31) | ((align >> 8) << 5)) - 1) : 0;
+      in->align = decode_alloca_align(align);
       break;
    }
    case FUNC_CODE_INST_LOAD: {

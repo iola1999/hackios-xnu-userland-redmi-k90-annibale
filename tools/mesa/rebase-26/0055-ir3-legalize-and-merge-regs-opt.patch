@@ -1,0 +1,195 @@
+ir3: preserve (ss)/(sy) on opt_jump fallthrough removal, defer unreachable block cleanup, and split merge_sets_interfere dominance stacks
+
+Backports upstream commits a4a7807c0c5a, 2f8478ce085d, and df4ac9017f82 while
+preserving 0047's loop-exit reconvergence handling.
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 2e268a6..6a7534f 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1081,6 +1081,11 @@ resolve_dest_block(struct ir3_block *block)
+          struct ir3_instruction *instr =
+             list_first_entry(&block->instr_list, struct ir3_instruction, node);
+          if (instr->opc == OPC_JUMP) {
++            /* Keep single-jump blocks carrying sync flags so fallthrough
++             * jump removal can transfer (ss)/(sy) instead of bypassing them.
++             */
++            if (instr->flags & (IR3_INSTR_SS | IR3_INSTR_SY))
++               return block;
+             /* If this jump is backwards, then we will probably convert
+              * the jump being resolved to a backwards jump, which will
+              * change a loop-with-continue or loop-with-if into a
+@@ -1110,7 +1115,7 @@ remove_unused_block(struct ir3_block *old_target)
+    }
+ }
+ 
+-static bool
++static void
+ retarget_jump(struct ir3_instruction *instr, struct ir3_block *new_target)
+ {
+    struct ir3_block *old_target = instr->cat0.target;
+@@ -1131,13 +1136,6 @@ retarget_jump(struct ir3_instruction *instr, struct ir3_block *new_target)
+    ir3_block_remove_predecessor(old_target, cur_block);
+ 
+    instr->cat0.target = new_target;
+-
+-   if (old_target->predecessors_count == 0) {
+-      remove_unused_block(old_target);
+-      return true;
+-   }
+-
+-   return false;
+ }
+ 
+ static bool
+@@ -1178,12 +1176,7 @@ opt_jump(struct ir3 *ir)
+          struct ir3_block *tblock = resolve_dest_block(instr->cat0.target);
+          if (tblock != instr->cat0.target) {
+             progress = true;
+-
+-            /* Exit early if we deleted a block to avoid iterator
+-             * weirdness/assert fails
+-             */
+-            if (retarget_jump(instr, tblock))
+-               return true;
++            retarget_jump(instr, tblock);
+          }
+       }
+ 
+@@ -1215,6 +1208,18 @@ opt_jump(struct ir3 *ir)
+             continue;
+          struct ir3_block *tblock = jumps[i]->cat0.target;
+          if (&tblock->node == block->node.next) {
++            /* Move the jump's (ss)/(sy) to the other branch, or to a nop if
++             * there is none.
++             */
++            unsigned sync = jumps[i]->flags & (IR3_INSTR_SS | IR3_INSTR_SY);
++            struct ir3_instruction *other = jumps[1 - i];
++            if (other) {
++               other->flags |= sync;
++            } else if (sync) {
++               struct ir3_builder build =
++                  ir3_builder_at(ir3_before_instr(jumps[i]));
++               ir3_NOP(&build)->flags |= sync;
++            }
+             list_delinit(&jumps[i]->node);
+             progress = true;
+             break;
+@@ -1222,6 +1227,17 @@ opt_jump(struct ir3 *ir)
+       }
+    }
+ 
++   foreach_block_safe (block, &ir->block_list) {
++      /* Don't remove the end block since it can legitimately have 0
++       * predecessors when kill_sched added a branch to it.
++       */
++      if (block != ir3_start_block(ir) && block != ir3_end_block(ir) &&
++          block->predecessors_count == 0) {
++         remove_unused_block(block);
++         progress = true;
++      }
++   }
++
+    return progress;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_merge_regs.c b/src/freedreno/ir3/ir3_merge_regs.c
+index 593790a..e8560ac 100644
+--- a/src/freedreno/ir3/ir3_merge_regs.c
++++ b/src/freedreno/ir3/ir3_merge_regs.c
+@@ -241,9 +241,10 @@ merge_sets_interfere(struct ir3_liveness *live, struct ir3_merge_set *a,
+    if (b_offset < 0)
+       return merge_sets_interfere(live, b, a, -b_offset);
+ 
+-   struct merge_def dom[a->regs_count + b->regs_count];
++   struct merge_def a_dom[MAX2(a->regs_count, 1)];
++   struct merge_def b_dom[MAX2(b->regs_count, 1)];
+    unsigned a_index = 0, b_index = 0;
+-   int dom_index = -1;
++   int a_dom_index = -1, b_dom_index = -1;
+ 
+    /* Reject trying to merge the sets if the alignment doesn't work out */
+    if ((a->alignment + b_offset) % b->alignment != 0)
+@@ -251,58 +252,59 @@ merge_sets_interfere(struct ir3_liveness *live, struct ir3_merge_set *a,
+ 
+    while (a_index < a->regs_count || b_index < b->regs_count) {
+       struct merge_def current;
++      bool current_in_b;
+       if (a_index == a->regs_count) {
+          current.reg = b->regs[b_index];
+          current.offset = current.reg->merge_set_offset + b_offset;
++         current_in_b = true;
+          b_index++;
+       } else if (b_index == b->regs_count) {
+          current.reg = a->regs[a_index];
+          current.offset = current.reg->merge_set_offset;
++         current_in_b = false;
+          a_index++;
+       } else {
+          if (def_after(b->regs[b_index], a->regs[a_index])) {
+             current.reg = a->regs[a_index];
+             current.offset = current.reg->merge_set_offset;
++            current_in_b = false;
+             a_index++;
+          } else {
+             current.reg = b->regs[b_index];
+             current.offset = current.reg->merge_set_offset + b_offset;
++            current_in_b = true;
+             b_index++;
+          }
+       }
+ 
+-      while (dom_index >= 0 &&
+-             !def_dominates(dom[dom_index].reg, current.reg)) {
+-         dom_index--;
++      while (a_dom_index >= 0 &&
++             !def_dominates(a_dom[a_dom_index].reg, current.reg)) {
++         a_dom_index--;
++      }
++      while (b_dom_index >= 0 &&
++             !def_dominates(b_dom[b_dom_index].reg, current.reg)) {
++         b_dom_index--;
+       }
+ 
+-      /* TODO: in the original paper, just dom[dom_index] needs to be
+-       * checked for interference. We implement the value-chasing extension
+-       * as well as support for sub-registers, which complicates this
+-       * significantly because it's no longer the case that if a dominates b
+-       * dominates c and a and b don't interfere then we only need to check
+-       * interference between b and c to be sure a and c don't interfere --
+-       * this means we may have to check for interference against values
+-       * higher in the stack then dom[dom_index]. In the paper there's a
+-       * description of a way to do less interference tests with the
+-       * value-chasing extension, but we'd have to come up with something
+-       * ourselves for handling the similar problems that come up with
+-       * allowing values to contain subregisters. For now we just test
+-       * everything in the stack.
+-       */
+-      for (int i = 0; i <= dom_index; i++) {
+-         if (can_skip_interference(&current, &dom[i]))
++      /* Test current only against the other merge set's dominance stack. */
++      struct merge_def *other_dom = current_in_b ? a_dom : b_dom;
++      int other_dom_index = current_in_b ? a_dom_index : b_dom_index;
++      for (int i = 0; i <= other_dom_index; i++) {
++         if (can_skip_interference(&current, &other_dom[i]))
+             continue;
+ 
+          /* Ok, now we actually have to check interference. Since we know
+-          * that dom[i] dominates current, this boils down to checking
+-          * whether dom[i] is live after current.
++          * that other_dom[i] dominates current, this boils down to checking
++          * whether other_dom[i] is live after current.
+           */
+-         if (ir3_def_live_after(live, dom[i].reg, current.reg->instr))
++         if (ir3_def_live_after(live, other_dom[i].reg, current.reg->instr))
+             return true;
+       }
+ 
+-      dom[++dom_index] = current;
++      if (current_in_b)
++         b_dom[++b_dom_index] = current;
++      else
++         a_dom[++a_dom_index] = current;
+    }
+ 
+    return false;

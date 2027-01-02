@@ -1,0 +1,64 @@
+ir3: enable dual-wave reconvergence on VS and split gen8 2-component 32-bit isam.v
+
+Includes MESA_SHADER_VERTEX in dual-wave reconvergence calculation so skinning
+vertex shaders with subgroup operations receive (jp) markers, and splits 32-bit
+2-component isam.v SSBO loads on gen >= 8 into two scalar reads.
+
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 061606f..b73755e 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -2013,6 +2013,33 @@ emit_readonly_load_uav(struct ir3_context *ctx,
+ {
+    struct ir3_builder *b = &ctx->build;
+    struct tex_src_info info = get_image_ssbo_samp_tex_src(ctx, index, false);
++   unsigned num_components = intr->def.num_components;
++
++   /* On A8xx (gen >= 8), 2-component 32-bit isam.v (u32)(xy) can return stale
++    * data in the second component; emit two scalar isam.v (u32)(x) reads.
++    */
++   if (ctx->compiler->gen >= 8 && ctx->compiler->info->props.has_isam_v &&
++       !uav_load && intr->def.bit_size == 32 && num_components == 2) {
++      for (unsigned c = 0; c < 2; c++) {
++         struct ir3_instruction *c_coords = coords;
++         unsigned c_imm = imm_offset + c;
++         if (c_imm > 255) {
++            c_coords = ir3_ADD_U(b, coords, 0, create_immed(b, c_imm), 0);
++            c_imm = 0;
++         }
++         struct ir3_instruction *sam =
++            emit_sam(ctx, OPC_ISAM, info, TYPE_U32, MASK(1),
++                     c_coords, create_immed(b, c_imm));
++         ir3_handle_nonuniform(sam, intr);
++         sam->barrier_class = IR3_BARRIER_BUFFER_R;
++         sam->barrier_conflict = IR3_BARRIER_BUFFER_W;
++         sam->flags |= (IR3_INSTR_V | IR3_INSTR_INV_1D);
++         if (c_imm)
++            sam->flags |= IR3_INSTR_IMM_OFFSET;
++         ir3_split_dest(b, &dst[c], sam, 0, 1);
++      }
++      return;
++   }
+ 
+    struct ir3_instruction *src1;
+    if (ctx->compiler->info->props.has_isam_v && !uav_load) {
+@@ -2022,7 +2049,6 @@ emit_readonly_load_uav(struct ir3_context *ctx,
+       src1 = NULL;
+    }
+ 
+-   unsigned num_components = intr->def.num_components;
+    struct ir3_instruction *sam =
+       emit_sam(ctx, OPC_ISAM, info, utype_for_size(intr->def.bit_size),
+                MASK(num_components), coords, src1);
+diff --git a/src/freedreno/ir3/ir3_reconvergence.c b/src/freedreno/ir3/ir3_reconvergence.c
+index b0d2434..4bb3511 100644
+--- a/src/freedreno/ir3/ir3_reconvergence.c
++++ b/src/freedreno/ir3/ir3_reconvergence.c
+@@ -407,6 +407,7 @@ ir3_calc_reconvergence(struct ir3_shader_variant *so)
+ 
+    if (so->compiler->info->props.has_dual_wave_dispatch &&
+        (ir3_shader_compute(so) ||
++        so->type == MESA_SHADER_VERTEX ||
+         so->type == MESA_SHADER_FRAGMENT)) {
+       calc_reconvergence(so, true);
+ 

@@ -134,6 +134,14 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
               air_val_ssa(c, name[5] == 'f' ? nir_fabs(&c->b, a) : nir_iabs(&c->b, a)));
       return true;
    }
+   if (!strncmp(name, "llvm.copysign.", 14)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      nir_def *b = air_get_ssa(c, in->operands[2]);
+      if (!a || !b)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, air_copysign(&c->b, a, b)));
+      return true;
+   }
    /* NIR's min/max return the numeric operand for a single NaN and retain
     * the input element width and vector shape. */
    if (!strncmp(name, "llvm.minnum.", 12) || !strncmp(name, "llvm.maxnum.", 12)) {

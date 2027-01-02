@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the Mesa 26.2.5 ir3/A830 fixes regression (0041-0049) without a GPU."""
+"""Build and run the Mesa 26.2.5 ir3/A830 fixes regression (0041-0049, 0052-0055) without a GPU."""
 
 import argparse
 import hashlib
@@ -33,6 +33,10 @@ NEW_PATCHES = (
     "0047-ir3-legalize-loop-exit-jp.patch",
     "0048-a830-degenerate-prims-quirk.patch",
     "0049-fd-linear-import-unpadded-sysmem.patch",
+    "0052-fd6-a830-fence-gmem-and-descriptors.patch",
+    "0053-ir3-a830-vs-reconvergence-and-isam-v-split.patch",
+    "0054-ir3-correctness-fixes.patch",
+    "0055-ir3-legalize-and-merge-regs-opt.patch",
 )
 
 IR3_REG_BASE = """
@@ -89,6 +93,22 @@ IR3_CASES = [
      "64-bit phis handed to the backend=0"),
     ("ir3", "fiber", "fiber: getfiberid=0", "fiber: getfiberid=1"),
     ("ir3", "loop-exit-jp", "without (jp) behind=1", "without (jp) behind=0"),
+    ("ir3", "vs-reconvergence", "vs-reconvergence: wave_rp=0",
+     "vs-reconvergence: wave_rp="),
+    ("ir3", "isam-v-split", "isam-v-split: isam_xy=2",
+     "isam-v-split: isam_xy=0 isam_x=4 isam_xyzw=1 bad_imm=0"),
+    ("ir3", "bool-subgroup-norm", "bool-subgroup-norm: bool_and_one=0",
+     "bool-subgroup-norm: bool_and_one=2"),
+    ("ir3", "ubo-range-base-overflow", "ubo-range-base: global_vec4s=1",
+     "ubo-range-overflow: overflow_uploaded=0"),
+    ("ir3", "cf-conv-fold", "bad_u8_retype=1",
+     "cf-conv-fold: bad_signedness=0 bad_u8_retype=0"),
+    ("ir3", "icsel-eqz-8bit", "icsel-eqz-8bit: unlowered=1",
+     "icsel-eqz-8bit: unlowered=0"),
+    ("ir3", "kill-baryf-dep", "", "kill-baryf-dep: scheduled=1"),
+    ("ir3", "pvtmem-and-fquantize", "lower_fquantize2f16=0",
+     "pvtmem-and-fquantize: ret=-12"),
+    ("ir3", "opt-jump-sync", "sync_after_bar=0", "sync_after_bar=1"),
 ]
 
 FD6_CASES = [
@@ -96,6 +116,12 @@ FD6_CASES = [
      "a830-fill: vpc=3 pc=2 gras=3"),
     ("fd6", "linear-import-sysmem", "odd-height-in-large-bo: ok=1 sysmem_only=0",
      "owned-page-tail: ok=1 sysmem_only=0"),
+    ("fd6", "fence-write-a8xx", "dwords=2 has_seqno=0",
+     "dwords=5 has_seqno=1 clean_plain=1"),
+    ("fd6", "gmem-fb-read-and-vsc", "gmem-fb-read: loads_events=0",
+     "vsc-overflow: draw_tag=1 prim_tag=3"),
+    ("fd6", "buffer-view-and-4gib", "word2_match=0",
+     "returned_size=0"),
 ]
 
 

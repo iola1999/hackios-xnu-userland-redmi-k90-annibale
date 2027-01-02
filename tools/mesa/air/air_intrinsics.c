@@ -295,6 +295,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh")) {
+      r = air_asinh(&c->b, a[0]);
+   } else if (!strcmp(op, "fast_acosh") || !strcmp(op, "acosh")) {
+      r = air_acosh(&c->b, a[0]);
+   } else if (!strcmp(op, "fast_atanh") || !strcmp(op, "atanh")) {
+      r = air_atanh(&c->b, a[0]);
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       /* the natural one: Apple's compiler names exp and exp2 separately */
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
@@ -329,6 +335,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_fdiv(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "saturate") || !strcmp(op, "fast_saturate")) {
       r = nir_fsat(&c->b, a[0]);
+   } else if (!strcmp(op, "copysign") || !strcmp(op, "fast_copysign")) {
+      r = air_copysign(&c->b, a[0], a[1]);
+   } else if (!strcmp(op, "fdim") || !strcmp(op, "fast_fdim")) {
+      r = air_fdim(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "sign") && is_float) {
       /* Metal's sign is OpenCL's: sign(-0) is -0, sign(+0) is +0, sign(NaN)
        * is +0. nir_fsign will not promise that -- its own documentation says
@@ -409,6 +419,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "sub_sat")) {
       r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
+   } else if (!strcmp(op, "mad_sat")) {
+      r = air_mad_sat(&c->b, a[0], a[1], a[2], is_signed);
+   } else if (!strcmp(op, "hadd") || !strcmp(op, "rhadd")) {
+      r = air_hadd(&c->b, a[0], a[1], is_signed, op[0] == 'r');
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount")) {
@@ -680,6 +694,27 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- atomics ------------------------------------------------------------ */
 
+static void
+emit_atomic_order_barrier(struct air_ctx *c, bool shared,
+                          uint64_t scope_arg, uint64_t mem_flags)
+{
+   nir_variable_mode modes =
+      shared ? nir_var_mem_shared : (nir_var_mem_ssbo | nir_var_mem_global);
+   if (mem_flags & 1)
+      modes |= nir_var_mem_ssbo | nir_var_mem_global;
+   if (mem_flags & (2 | 8))
+      modes |= nir_var_mem_shared;
+   if (mem_flags & 4)
+      modes |= nir_var_image;
+   mesa_scope memory_scope =
+      (!shared && scope_arg != 1) ? SCOPE_DEVICE : SCOPE_WORKGROUP;
+   nir_barrier(&c->b, .execution_scope = SCOPE_NONE,
+               .memory_scope = memory_scope,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = modes);
+   c->nir->info.uses_memory_barrier = true;
+}
+
 static bool
 atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
@@ -768,10 +803,13 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
           !air_const_uint(in->operands[5], &forder))
          return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with a memory order "
                              "that is not a constant", where);
-      if (sorder != 0 || forder != 0)
-         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with memory_order "
-                             "%u/%u; only relaxed (0) is translated",
-                          where, (unsigned)sorder, (unsigned)forder);
+      uint64_t scope_arg = 2, mem_flags = 0;
+      if (in->num_operands > 6)
+         air_const_uint(in->operands[6], &scope_arg);
+      if (in->num_operands > 7 && in->operands[7]->type &&
+          in->operands[7]->type->bits > 1)
+         air_const_uint(in->operands[7], &mem_flags);
+      bool ordered = sorder != 0 || forder != 0;
       struct air_val *ev = air_get(c, in->operands[2]);
       nir_def *desired = air_get_ssa(c, in->operands[3]);
       if (!ev || !desired)
@@ -782,17 +820,21 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       nir_def *cmp = air_load_ptr(c, ev->ptr, in->base.type, 0);
       if (!cmp)
          return false;
+      if (!shared && p.class != AIR_PTR_SSBO)
+         return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
+      if (ordered)
+         emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
       nir_def *old;
       if (shared) {
          old = nir_shared_atomic_swap(&c->b, desired->bit_size, off, cmp, desired,
                                       .atomic_op = nir_atomic_op_cmpxchg);
-      } else if (p.class == AIR_PTR_SSBO) {
+      } else {
          old = nir_ssbo_atomic_swap(&c->b, desired->bit_size,
                                     nir_imm_int(&c->b, p.binding), off, cmp, desired,
                                     .atomic_op = nir_atomic_op_cmpxchg);
-      } else {
-         return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
       }
+      if (ordered)
+         emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
       if (!air_store_ptr(c, ev->ptr, old, 0))
          return false;
       if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
@@ -800,15 +842,10 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return true;
    }
 
-   /* The memory order, which this lowering is right for exactly one value of.
-    * That argument is Metal's memory_order, and every atomic in the corpus
-    * passes 0 -- memory_order_relaxed. A relaxed load or store of an aligned
-    * 32-bit word is a plain load or store, which is what happens below, and a
-    * relaxed read-modify-write needs no barrier either. A stronger order would
-    * need one that is not emitted, so rather than ignore the argument and be
-    * quietly wrong on a shader that asks for more, refuse it by name. Read
-    * through air_const_uint because a zero arrives as CST_CODE_NULL about as
-    * often as as an integer.
+   /* Metal's memory_order is 0 for relaxed; non-relaxed orders (acquire,
+    * release, acq_rel, seq_cst) emit conservative ACQ_REL memory barriers
+    * before and after the access while leaving relaxed code unchanged. Read
+    * through air_const_uint because zero often arrives as CST_CODE_NULL.
     */
    unsigned iorder = !strcmp(op, "load") ? 2 : 3;
    uint64_t order;
@@ -816,21 +853,36 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
        !air_const_uint(in->operands[iorder], &order))
       return air_error(c, "intrinsic: air.atomic.%s.%s with a memory order that is "
                           "not a constant", where, op);
-   if (order != 0)
-      return air_error(c, "intrinsic: air.atomic.%s.%s with memory_order %u; only "
-                          "relaxed (0) is translated, and a stronger one needs a "
-                          "barrier this does not emit", where, op, (unsigned)order);
+   uint64_t scope_arg = shared ? 1 : 2, mem_flags = 0;
+   if (in->num_operands > iorder + 1)
+      air_const_uint(in->operands[iorder + 1], &scope_arg);
+   if (in->num_operands > iorder + 2 && in->operands[iorder + 2]->type &&
+       in->operands[iorder + 2]->type->bits > 1)
+      air_const_uint(in->operands[iorder + 2], &mem_flags);
+   bool ordered = order != 0;
 
    if (!strcmp(op, "load")) {
+      if (ordered)
+         emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
       nir_def *r = air_load_ptr(c, p, in->base.type, 0);
       if (!r)
          return false;
+      if (ordered)
+         emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
       air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    if (!strcmp(op, "store")) {
       nir_def *v = air_get_ssa(c, in->operands[2]);
-      return v && air_store_ptr(c, p, v, 0);
+      if (!v)
+         return false;
+      if (ordered)
+         emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
+      if (!air_store_ptr(c, p, v, 0))
+         return false;
+      if (ordered)
+         emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
+      return true;
    }
 
    /* `atomic_float` spells its fetch-and-add `add.f32`; air_entry.inc makes a compare-exchange
@@ -842,8 +894,10 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return air_error(c, "intrinsic: air.atomic.%s.%s on %s; only add and xchg are "
                           "translated for floats", where, op, n->part[n->num - 1]);
 
+   bool negate_val = false;
    nir_atomic_op aop;
    if (!strcmp(op, "add")) aop = is_float ? nir_atomic_op_fadd : nir_atomic_op_iadd;
+   else if (!strcmp(op, "sub")) { aop = nir_atomic_op_iadd; negate_val = true; }
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -855,15 +909,21 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    nir_def *v = air_get_ssa(c, in->operands[2]);
    if (!v)
       return false;
+   if (!shared && p.class != AIR_PTR_SSBO)
+      return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
+   if (negate_val)
+      v = nir_ineg(&c->b, v);
+   if (ordered)
+      emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
-   } else if (p.class == AIR_PTR_SSBO) {
+   } else {
       r = nir_ssbo_atomic(&c->b, v->bit_size, nir_imm_int(&c->b, p.binding), off, v,
                           .atomic_op = aop);
-   } else {
-      return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
    }
+   if (ordered)
+      emit_atomic_order_barrier(c, shared, scope_arg, mem_flags);
    if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
       air_set(c, &in->base, air_val_ssa(c, r));
    return true;

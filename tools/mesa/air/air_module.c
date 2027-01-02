@@ -626,6 +626,15 @@ read_constants_block(struct reader *r)
 
 /* -- module records ----------------------------------------------------- */
 
+static unsigned
+decode_align(uint64_t v)
+{
+   if (!v)
+      return 0;
+   uint64_t exp = v - 1;
+   return 1u << (exp >= 29 ? 29u : (unsigned)exp);
+}
+
 static bool
 read_globalvar(struct reader *r, const struct air_bs_entry *e)
 {
@@ -637,7 +646,7 @@ read_globalvar(struct reader *r, const struct air_bs_entry *e)
       return fail(r, "GLOBALVAR too short");
    const uint64_t *ops = e->ops + prefix;
    unsigned n = e->num_ops - prefix;
-   if (ops[4] > 32)
+   if (ops[4] > 33)
       return fail(r, "GLOBALVAR alignment is out of range");
 
    struct air_global *g = rzalloc(m, struct air_global);
@@ -663,7 +672,7 @@ read_globalvar(struct reader *r, const struct air_bs_entry *e)
    g->base.type = pointer_to(r, g->value_type, g->addrspace);
    g->init_id = ops[2];
    g->linkage = ops[3];
-   g->align = ops[4] ? 1u << (ops[4] - 1) : 0;
+   g->align = decode_align(ops[4]);
    if (ops[5]) {
       if (ops[5] - 1 >= m->num_section_names)
          return fail(r, "GLOBALVAR names section %" PRIu64, ops[5] - 1);
@@ -693,7 +702,7 @@ read_function_record(struct reader *r, const struct air_bs_entry *e)
       return fail(r, "FUNCTION too short");
    const uint64_t *ops = e->ops + prefix;
    unsigned n = e->num_ops - prefix;
-   if (ops[5] > 32)
+   if (ops[5] > 33)
       return fail(r, "FUNCTION alignment is out of range");
 
    struct air_function *f = rzalloc(m, struct air_function);
@@ -716,7 +725,7 @@ read_function_record(struct reader *r, const struct air_bs_entry *e)
    f->is_declaration = ops[2];
    f->linkage = ops[3];
    f->paramattr = ops[4];
-   f->align = ops[5] ? 1u << (ops[5] - 1) : 0;
+   f->align = decode_align(ops[5]);
    if (n > 6 && ops[6]) {
       if (ops[6] - 1 >= m->num_section_names)
          return fail(r, "FUNCTION names section %" PRIu64, ops[6] - 1);

@@ -1,0 +1,265 @@
+freedreno/a6xx: A830 autotune fence, GMEM fb_read barriers, VSC tag, 32-bit buffer descriptors, >4 GiB guard, and resource_get_address
+
+Backports upstream commits f968168a7cc9, 2b6602eb4b20, 33643dab0650,
+313d972d9562, c51e70c3ff1e, 2d2b3a986e87 (5b2db4b8e3e3), and 466b755bf3df,
+and wires pipe_screen::resource_get_address to fd_bo_get_iova.
+
+diff --git a/src/freedreno/common/freedreno_gpu_event.h b/src/freedreno/common/freedreno_gpu_event.h
+index ecc1324..ef02061 100644
+--- a/src/freedreno/common/freedreno_gpu_event.h
++++ b/src/freedreno/common/freedreno_gpu_event.h
+@@ -35,6 +35,7 @@ enum fd_gpu_event : uint32_t {
+     FD_FLUSH_SO_1,
+     FD_FLUSH_SO_2,
+     FD_FLUSH_SO_3,
++    FD_CACHE_FLUSH_TS,
+     FD_CACHE_CLEAN,
+     FD_CACHE_INVALIDATE,
+     FD_CCU_INVALIDATE_DEPTH,
+@@ -51,6 +52,8 @@ enum fd_gpu_event : uint32_t {
+     FD_CCU_RESOLVE,
+     FD_LABEL,
+     FD_DUMMY_EVENT,
++    FD_SUBPASS_FENCE,
++    FD_SUBPASS_SLICE_FENCE,
+ 
+     FD_GPU_EVENT_MAX,
+ };
+@@ -78,6 +81,7 @@ constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP == A6XX)
+     {FLUSH_SO_1, false},              /* FD_FLUSH_SO_1 */
+     {FLUSH_SO_2, false},              /* FD_FLUSH_SO_2 */
+     {FLUSH_SO_3, false},              /* FD_FLUSH_SO_3 */
++    {CACHE_FLUSH_TS, true},           /* FD_CACHE_FLUSH_TS */
+     {CACHE_FLUSH_TS, true},           /* FD_CACHE_CLEAN */
+     {CACHE_INVALIDATE, false},        /* FD_CACHE_INVALIDATE */
+     {PC_CCU_INVALIDATE_DEPTH, false}, /* FD_CCU_INVALIDATE_DEPTH */
+@@ -96,7 +100,7 @@ constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP == A6XX)
+ };
+ 
+ template <chip CHIP>
+-constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A7XX)>[FD_GPU_EVENT_MAX] = {
++constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP == A7XX)>[FD_GPU_EVENT_MAX] = {
+     {WRITE_PRIMITIVE_COUNTS, false},  /* FD_WRITE_PRIMITIVE_COUNTS */
+     {START_PRIMITIVE_CTRS, false},    /* FD_START_PRIMITIVE_CTRS */
+     {STOP_PRIMITIVE_CTRS, false},     /* FD_STOP_PRIMITIVE_CTRS */
+@@ -110,6 +114,7 @@ constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A7XX)
+     {FLUSH_SO_1, false},              /* FD_FLUSH_SO_1 */
+     {FLUSH_SO_2, false},              /* FD_FLUSH_SO_2 */
+     {FLUSH_SO_3, false},              /* FD_FLUSH_SO_3 */
++    {CACHE_FLUSH_TS, true},           /* FD_CACHE_FLUSH_TS */
+     {CACHE_CLEAN, false},             /* FD_CACHE_CLEAN */
+     {CACHE_INVALIDATE7, false},       /* FD_CACHE_INVALIDATE */
+     {CCU_INVALIDATE_DEPTH, false},    /* FD_CCU_INVALIDATE_DEPTH */
+@@ -126,6 +131,43 @@ constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A7XX)
+     {CCU_RESOLVE, false},             /* FD_CCU_RESOLVE */
+     {DEBUG_LABEL, false},             /* FD_LABEL */
+     {DUMMY_EVENT, false},             /* FD_DUMMY_EVENT */
++    {SUBPASS_FENCE, false},           /* FD_SUBPASS_FENCE */
++};
++
++template <chip CHIP>
++constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A8XX)>[FD_GPU_EVENT_MAX] = {
++    {WRITE_PRIMITIVE_COUNTS, false},  /* FD_WRITE_PRIMITIVE_COUNTS */
++    {START_PRIMITIVE_CTRS, false},    /* FD_START_PRIMITIVE_CTRS */
++    {STOP_PRIMITIVE_CTRS, false},     /* FD_STOP_PRIMITIVE_CTRS */
++    {START_FRAGMENT_CTRS, false},     /* FD_START_FRAGMENT_CTRS */
++    {STOP_FRAGMENT_CTRS, false},      /* FD_STOP_FRAGMENT_CTRS */
++    {START_COMPUTE_CTRS, false},      /* FD_START_COMPUTE_CTRS */
++    {STOP_COMPUTE_CTRS, false},       /* FD_STOP_COMPUTE_CTRS */
++    {ZPASS_DONE, false},              /* FD_ZPASS_DONE */
++    {RB_DONE_TS, true},               /* FD_RB_DONE */
++    {FLUSH_SO_0, false},              /* FD_FLUSH_SO_0 */
++    {FLUSH_SO_1, false},              /* FD_FLUSH_SO_1 */
++    {FLUSH_SO_2, false},              /* FD_FLUSH_SO_2 */
++    {FLUSH_SO_3, false},              /* FD_FLUSH_SO_3 */
++    {CACHE_FLUSH_TS, true},           /* FD_CACHE_FLUSH_TS */
++    {CACHE_CLEAN, false},             /* FD_CACHE_CLEAN */
++    {CACHE_INVALIDATE7, false},       /* FD_CACHE_INVALIDATE */
++    {CCU_INVALIDATE_DEPTH, false},    /* FD_CCU_INVALIDATE_DEPTH */
++    {CCU_INVALIDATE_COLOR, false},    /* FD_CCU_INVALIDATE_COLOR */
++    {CCU_RESOLVE_CLEAN, false},       /* FD_CCU_CLEAN_BLIT_CACHE */
++    {CCU_CLEAN_DEPTH, false},         /* FD_CCU_CLEAN_DEPTH */
++    {CCU_CLEAN_COLOR, false},         /* FD_CCU_CLEAN_COLOR */
++    {LRZ_CLEAR, false},               /* FD_LRZ_CLEAR */
++    {LRZ_FLIP_BUFFER, false},         /* FD_LRZ_FLIP */
++    {LRZ_CACHE_FLUSH, false},         /* FD_LRZ_FLUSH */
++    {LRZ_CACHE_INVALIDATE, false},    /* FD_LRZ_INVALIDATE */
++    {VSC_BINNING_START, false},       /* FD_VSC_BINNING_START */
++    {VSC_BINNING_END, false},         /* FD_VSC_BINNING_END */
++    {CCU_RESOLVE, false},             /* FD_CCU_RESOLVE */
++    {DEBUG_LABEL, false},             /* FD_LABEL */
++    {DUMMY_EVENT, false},             /* FD_DUMMY_EVENT */
++    {SUBPASS_FENCE, false},           /* FD_SUBPASS_FENCE */
++    {SUBPASS_SLICE_FENCE, false},     /* FD_SUBPASS_SLICE_FENCE */
+ };
+ 
+ #endif
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+index 3ddcf0b..ebc2232 100644
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -631,9 +631,7 @@ fdl6_buffer_view_init(uint32_t *descriptor, enum pipe_format format,
+       descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(iova >> 32) |
+                       A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER) |
+                       A8XX_TEX_MEMOBJ_1_STRUCTSIZETEXELS(struct_size_texels);
+-      descriptor[2] = A8XX_TEX_MEMOBJ_2_WIDTH(elements & ((1 << 15) - 1)) |
+-                      A8XX_TEX_MEMOBJ_2_HEIGHT(elements >> 15) |
+-                      A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE);
++      descriptor[2] = A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS(elements);
+       descriptor[3] = A8XX_TEX_MEMOBJ_3_FMT(fd6_texture_format(buffer_format, TILE6_LINEAR, false)) |
+                       A8XX_TEX_MEMOBJ_3_SWAP(fd6_texture_swap(buffer_format, TILE6_LINEAR, false)) |
+                       fdl6_texswiz<CHIP>(&args, false);
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.h b/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
+index 3f038ee..f0d016d 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
+@@ -341,7 +341,7 @@ template <chip CHIP>
+ static inline void
+ fd6_fence_write(fd_cs &cs, uint32_t val, struct fd_bo *bo, uint32_t offset)
+ {
+-   __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
++   __event_write<CHIP>(cs, FD_CACHE_FLUSH_TS, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
+ }
+ 
+ template <chip CHIP>
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+index e041583..8696df1 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -711,7 +711,7 @@ emit_vsc_overflow_test(struct fd_batch *batch)
+          ))
+          .add(CP_COND_WRITE5_4(.mask = ~0))
+          .add(CP_COND_WRITE5_WRITE_ADDR(control_ptr(fd6_ctx, vsc_overflow)))
+-         .add(CP_COND_WRITE5_7(.write_data = 1 + fd6_ctx->vsc_prim_strm_pitch));
++         .add(CP_COND_WRITE5_7(.write_data = 3 + fd6_ctx->vsc_prim_strm_pitch));
+    }
+ 
+    fd_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+@@ -1766,10 +1766,30 @@ fd_probe_tile_ring_create(const char *kind, struct fd_batch *batch,
+    fflush(stdout);
+ }
+ 
++template <chip CHIP>
++static void
++emit_fbfetch_barrier(struct fd_batch *batch, fd_cs &cs)
++{
++   struct fd_context *ctx = batch->ctx;
++
++   /* Complete GMEM BLIT writes before framebuffer-fetch reads. */
++   fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_BLIT_CACHE);
++
++   if (CHIP >= A8XX) {
++      fd6_event_write<CHIP>(ctx, cs, FD_DUMMY_EVENT);
++      fd6_event_write<CHIP>(ctx, cs, FD_SUBPASS_SLICE_FENCE);
++      fd6_event_write<CHIP>(ctx, cs, FD_DUMMY_EVENT);
++   } else {
++      fd6_event_write<CHIP>(ctx, cs, FD_SUBPASS_FENCE);
++   }
++}
++
+ template <chip CHIP>
+ static void
+ prepare_tile_setup(struct fd_batch *batch)
+ {
++   const bool fb_read = CHIP >= A7XX && (batch->gmem_reason & FD_GMEM_FB_READ);
++
+    if (batch->restore) {
+       batch->tile_loads =
+          fd_submit_new_ringbuffer(batch->submit, 0x1000, FD_RINGBUFFER_STREAMING);
+@@ -1780,6 +1800,14 @@ prepare_tile_setup(struct fd_batch *batch)
+ 
+       set_blit_scissor(batch, cs);
+       emit_restore_blits<CHIP>(batch, cs);
++
++      const struct fd_batch_subpass *first =
++         list_is_empty(&batch->subpasses)
++            ? NULL
++            : list_first_entry(&batch->subpasses, struct fd_batch_subpass, node);
++      if (fb_read && (batch->restore & FD_BUFFER_COLOR) &&
++          !(first && (first->fast_cleared & FD_BUFFER_COLOR)))
++         emit_fbfetch_barrier<CHIP>(batch, cs);
+    }
+ 
+    foreach_subpass (subpass, batch) {
+@@ -1795,6 +1823,8 @@ prepare_tile_setup(struct fd_batch *batch)
+ 
+       set_blit_scissor(batch, cs);
+       emit_subpass_clears<CHIP>(batch, cs, subpass);
++      if (fb_read && (subpass->fast_cleared & FD_BUFFER_COLOR))
++         emit_fbfetch_barrier<CHIP>(batch, cs);
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+index 4140a87..969fc56 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -266,6 +266,9 @@ fd6_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+ 
+    fdl6_layout_image(&rsc->layout, screen->info, &params, NULL);
+ 
++   if (rsc->layout.size > UINT32_MAX)
++      return 0;
++
+    if (!FD_DBG(NOLRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
+       setup_lrz<CHIP>(rsc);
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 6e41137..4d67c9b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1540,14 +1540,20 @@ fd_resource_allocate_and_resolve(struct pipe_screen *pscreen,
+       size = screen->layout_resource(rsc, layout);
+    }
+ 
+-   /* special case for hw-query buffer, which we need to allocate before we
+-    * know the size:
+-    */
+    if (size == 0) {
+-      /* note, semi-intention == instead of & */
+-      assert(prsc->bind == PIPE_BIND_QUERY_BUFFER);
+-      *psize = 0;
+-      return prsc;
++      /* special case for hw-query buffer, which we need to allocate before we
++       * know the size:
++       *
++       * note, intentional == instead of &
++       */
++      if (prsc->bind == PIPE_BIND_QUERY_BUFFER) {
++         if (psize)
++            *psize = 0;
++         return prsc;
++      }
++
++      fd_resource_destroy(pscreen, prsc);
++      return NULL;
+    }
+ 
+    /* Set the layer size if the (non-a6xx) backend hasn't done so. */
+@@ -1932,6 +1938,18 @@ fd_memobj_destroy(struct pipe_screen *pscreen,
+    free(pmemobj);
+ }
+ 
++static uint64_t
++fd_resource_get_address(struct pipe_screen *pscreen,
++                        struct pipe_resource *prsc)
++{
++   (void)pscreen;
++   if (!prsc)
++      return 0;
++
++   struct fd_resource *rsc = fd_resource(prsc);
++   return rsc->bo ? fd_bo_get_iova(rsc->bo) : 0;
++}
++
+ void
+ fd_resource_screen_init(struct pipe_screen *pscreen)
+ {
+@@ -1945,6 +1963,7 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+    pscreen->resource_from_handle = fd_resource_from_handle;
+    pscreen->resource_get_handle = fd_resource_get_handle;
+    pscreen->resource_get_param = fd_resource_get_param;
++   pscreen->resource_get_address = fd_resource_get_address;
+    pscreen->resource_destroy = u_transfer_helper_resource_destroy;
+ 
+    pscreen->transfer_helper =

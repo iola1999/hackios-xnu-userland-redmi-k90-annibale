@@ -426,6 +426,19 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool software)
     */
    static const nir_lower_compute_system_values_options cs_options = { 0 };
    NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_options);
+   /* Software backends do not set nir_lower_imul_high64 in lower_int64_options,
+    * and nir_to_tgsi lacks 64-bit IMUL_HI/UMUL_HI. Lower 64-bit high-multiply
+    * ops emitted by 64-bit mad_sat and mul_hi before handing NIR to Gallium.
+    */
+   if (software && nir->options &&
+       !(nir->options->lower_int64_options & nir_lower_imul_high64)) {
+      const nir_shader_compiler_options *saved = nir->options;
+      nir_shader_compiler_options opts = *saved;
+      opts.lower_int64_options |= nir_lower_imul_high64;
+      nir->options = &opts;
+      NIR_PASS(_, nir, nir_lower_int64);
+      nir->options = saved;
+   }
    /*
     * ir3 needs nir_lower_io_use_interpolated_input_intrinsics. Without it every varying
     * this library drew was FLAT on the Adreno while softpipe interpolated it -- the
